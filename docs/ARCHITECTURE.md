@@ -31,7 +31,7 @@ Server-only responsibilities:
 - Clerk Billing entitlement checks
 - Convex mutations and queries that require verified identity
 - GroqCloud conversational AI calls
-- OpenRouter final-itinerary AI calls
+- Final-itinerary AI calls (GroqCloud by default, OpenRouter rollback)
 - Geoapify place-enrichment calls
 - Structured itinerary validation before persistence
 
@@ -70,27 +70,49 @@ itinerary generation remains disconnected; a complete brief transitions only
 to `READY_FOR_FINAL`.
 
 The `/api/ai-itinerary` route is the authenticated server boundary for final
-itinerary generation and remains on OpenRouter during this migration stage. It
-accepts complete normalized requirements only, requests the strict final
-itinerary schema, validates the model response server-side, and rejects
-mismatched itinerary day counts. Generated prices and place details are not
-verified facts until later Geoapify enrichment.
+itinerary generation. The provider is selected by the server-only
+`AI_ITINERARY_PROVIDER` variable: `groq` (default) calls `runGroqFinalItinerary`,
+and `openrouter` calls `runOpenRouterFinalItinerary` for rollback. There is no
+automatic dual-send or cross-provider fallback; a failure on the selected
+provider is returned as a sanitized error. The route accepts complete normalized
+requirements only, builds a provider-specific prompt (`lib/ai/final-itinerary-prompt.ts`),
+validates the model response server-side, rejects mismatched itinerary day
+counts, and declares `maxDuration = 60` with a 55-second route deadline so slow
+generations return a clean 504 envelope. Generated prices and place details are
+not verified facts until later Geoapify enrichment.
 
-Groq final-itinerary compatibility is validated only through an explicitly
-guarded live test and is not connected to `/api/ai-itinerary`. The isolated
-Groq path uses a provider-specific strict wire schema whose application-optional
-fields are required but nullable. Its pure normalizer removes only those null
-wire placeholders before the existing `parseFinalItineraryResponse` and
-`validateItineraryDuration` boundaries run. The provider-neutral application
-contract, storage shape, frontend envelope, and production OpenRouter route are
-unchanged.
+The Groq final path uses a provider-specific wire schema whose
+application-optional fields are required but nullable, sent with
+`strict: false` (the same proven pattern as `/api/ai-model`) so Groq's
+intermittent strict-mode `json_validate_failed` rejections do not block users.
+Runtime enforcement is unchanged and authoritative: the pure normalizer removes
+only null wire placeholders, then `parseFinalItineraryResponse` and
+`validateItineraryDuration` run before anything reaches the client. The model
+comes from optional `GROQ_ITINERARY_MODEL`, falling back to `GROQ_MODEL`.
+`runGroqFinalItinerary` performs at most one retry, only after an HTTP 400
+`json_validate_failed` (without a completion-exhaustion signal), invalid JSON,
+or application schema/duration validation failure. It never retries 401, 402,
+429, timeout, abort, truncation, or empty responses. The completion budget stays
+`min(4800, 1200 + 500 * durationDays)` and the prompt asks for concise output on
+trips of five or more days. The provider-neutral application contract, storage
+shape, and frontend envelope are unchanged.
+
+Provider failures map to user-safe envelope codes without exposing provider
+headers, keys, or bodies: HTTP 402 becomes `502 provider_billing_error`,
+429 becomes `429 provider_rate_limited`, timeout/abort becomes
+`504 provider_timeout`, and `output_truncated`, `invalid_json`,
+`schema_validation`, `validation_error`, `configuration_error`,
+`empty_response`, and `provider_error` are preserved. The create-trip client
+parses this `{ error, code }` envelope and shows tailored retry messages while
+preserving the confirmed brief.
 
 ## Generation Access Boundary
 
 Trip generation currently has no application-level generation quota beyond
 existing authentication and provider limits. The `/api/ai-itinerary` route
-authenticates the user, validates the final-generation request, calls OpenRouter,
-validates the model response, and returns the generated itinerary. A replacement
+authenticates the user, validates the final-generation request, calls the
+selected AI provider (Groq by default), validates the model response, and
+returns the generated itinerary. A replacement
 quota mechanism may be added later, but this project does not currently enforce
 one in memory, cookies, IP state, Convex, Clerk metadata, or another service.
 

@@ -48,6 +48,7 @@ type OpenRouterCallResult<T> =
       ok: false
       error: string
       code: OpenRouterFailureCode
+      httpStatus?: number
     }
 
 type OpenRouterConversationMessage = {
@@ -235,7 +236,11 @@ async function runOpenRouterConversationStep(
 
     logSafeOpenRouterError(error)
 
-    return openRouterFailure("provider_error", "OpenRouter provider call failed")
+    return openRouterFailure(
+      "provider_error",
+      "OpenRouter provider call failed",
+      getSafeHttpStatus(error)
+    )
   }
 }
 
@@ -320,7 +325,11 @@ async function runOpenRouterFinalItinerary(
 
     logSafeOpenRouterError(error)
 
-    return openRouterFailure("provider_error", "OpenRouter provider call failed")
+    return openRouterFailure(
+      "provider_error",
+      "OpenRouter provider call failed",
+      getSafeHttpStatus(error)
+    )
   }
 }
 
@@ -340,13 +349,32 @@ function parseJson(value: string): OpenRouterCallResult<unknown> {
 
 function openRouterFailure(
   code: OpenRouterFailureCode,
-  error: string
+  error: string,
+  httpStatus?: number
 ): OpenRouterCallResult<never> {
   return {
     ok: false,
     code,
     error,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
   }
+}
+
+function getSafeHttpStatus(error: unknown) {
+  const status =
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    typeof error.status === "number"
+      ? error.status
+      : undefined
+
+  return status !== undefined &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599
+    ? status
+    : undefined
 }
 
 function isAbortError(error: unknown) {

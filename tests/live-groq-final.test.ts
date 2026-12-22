@@ -43,6 +43,7 @@ describe.skipIf(!runLiveDiagnostic)("live Groq final HTTP 400 diagnostic", () =>
         messages: buildGroqFinalMessages(oneDayRequirements),
         durationDays: 1,
         maxCompletionTokens: oneDayExperimentalCompletionBudget,
+        maxRetries: 0,
       },
       undefined,
       {

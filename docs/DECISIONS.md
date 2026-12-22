@@ -144,3 +144,40 @@
 - Isolated Groq final validation does not authorize production cutover;
   `/api/ai-itinerary` remains on OpenRouter until a later evidence-backed
   decision.
+
+## 2026 Final Itinerary Groq Cutover
+
+- `/api/ai-itinerary` now defaults to GroqCloud. The previous OpenRouter route
+  failed with HTTP 402 (`provider_error` -> 502), so final generation moved to
+  the Groq path already used by `/api/ai-model`. OpenRouter remains available as
+  an explicit rollback via `AI_ITINERARY_PROVIDER=openrouter`.
+- Select the provider with the server-only `AI_ITINERARY_PROVIDER` variable
+  (`groq` | `openrouter`, default `groq`). Do not implement automatic dual-send
+  or cross-provider fallback; a failure on the selected provider is reported.
+- Groq final generation uses `strict: false` with `groqFinalItineraryWireSchema`
+  and an explicit JSON-only prompt. Evidence in Steps 4A.3 through 4A.4A showed
+  strict mode intermittently returning HTTP 400 `json_validate_failed`
+  (about 67% one-day success, a five-day failure), so strict mode is not used in
+  production. This supersedes the earlier "isolated Groq validation does not
+  authorize production cutover" note, based on the OpenRouter 402 outage.
+- Runtime validation remains authoritative. The wire normalizer, the shared
+  `parseFinalItineraryResponse`, and `validateItineraryDuration` still reject
+  invalid payloads before the client sees them.
+- `runGroqFinalItinerary` retries at most once, only for HTTP 400
+  `json_validate_failed` without an exhaustion signal, invalid JSON, or schema
+  validation failure. It never retries 401, 402, 429, timeout, abort, truncation,
+  or empty output. Opt-in live harnesses pin `maxRetries: 0` to keep exact
+  request counts.
+- `GROQ_ITINERARY_MODEL` optionally overrides the model for final generation and
+  falls back to `GROQ_MODEL`, so a higher-TPM model can be adopted without code
+  changes.
+- Keep the Groq completion budget at `min(4800, 1200 + 500 * durationDays)` for
+  the Free Plan and ask for concise output on trips of five or more days.
+- Map provider statuses to user-safe envelope codes: 402 -> 502
+  `provider_billing_error`, 429 -> 429 `provider_rate_limited`, timeout/abort ->
+  504 `provider_timeout`. Raw provider headers, keys, and bodies never reach the
+  browser.
+- The route declares `maxDuration = 60` and a 55-second deadline so Vercel never
+  returns a platform timeout page for slow generations.
+- Arcjet was removed earlier. `ARCJET_KEY` is unused and must not be referenced.
+

@@ -45,6 +45,7 @@ vi.mock("openai", () => {
 
 import {
   APIConnectionTimeoutError,
+  APIUserAbortError,
   RateLimitError,
 } from "openai"
 
@@ -72,10 +73,12 @@ import {
 
 const originalGroqApiKey = process.env.GROQ_API_KEY
 const originalGroqModel = process.env.GROQ_MODEL
+const originalGroqItineraryModel = process.env.GROQ_ITINERARY_MODEL
 
 beforeEach(() => {
   process.env.GROQ_API_KEY = "unit-test-secret"
   process.env.GROQ_MODEL = "unit-test-model"
+  delete process.env.GROQ_ITINERARY_MODEL
   openAiMocks.chatCreate.mockReset()
   openAiMocks.clientOptions.length = 0
 })
@@ -83,6 +86,7 @@ beforeEach(() => {
 afterEach(() => {
   restoreEnvironmentVariable("GROQ_API_KEY", originalGroqApiKey)
   restoreEnvironmentVariable("GROQ_MODEL", originalGroqModel)
+  restoreEnvironmentVariable("GROQ_ITINERARY_MODEL", originalGroqItineraryModel)
 })
 
 describe("Groq strict final wire schema", () => {
@@ -202,7 +206,7 @@ describe("Groq wire-to-application normalization", () => {
 })
 
 describe("isolated Groq final itinerary adapter", () => {
-  test("reconstructs the exact Step 4A.3 request without changing SDK options", async () => {
+  test("keeps the Step 4A.3 request shape except for the non-strict cutover", async () => {
     mockFinalCompletion(JSON.stringify(completeOneDayWireFixture))
     const observer = vi.fn()
 
@@ -215,12 +219,20 @@ describe("isolated Groq final itinerary adapter", () => {
       undefined,
       { observeProviderError: observer }
     )
+    const historicalRequest = getStep4A3OutgoingRequestSnapshot("unit-test-model")
 
     expect(result.ok).toBe(true)
     expect(observer).not.toHaveBeenCalled()
-    expect(getFirstChatRequest()).toEqual(
-      getStep4A3OutgoingRequestSnapshot("unit-test-model")
-    )
+    expect(getFirstChatRequest()).toEqual({
+      ...historicalRequest,
+      response_format: {
+        ...historicalRequest.response_format,
+        json_schema: {
+          ...historicalRequest.response_format.json_schema,
+          strict: false,
+        },
+      },
+    })
     expect(openAiMocks.chatCreate.mock.calls[0]?.[1]).toEqual({
       signal: undefined,
       timeout: 90_000,
@@ -229,9 +241,10 @@ describe("isolated Groq final itinerary adapter", () => {
       apiKey: "unit-test-secret",
       ...getStep4A3ClientSnapshot(),
     })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
   })
 
-  test("sends the strict wire schema with bounded Groq-native options", async () => {
+  test("sends the wire schema in non-strict mode with bounded Groq-native options", async () => {
     mockFinalCompletion(JSON.stringify(wireItinerary(1)))
 
     const result = await runFinal(1)
@@ -277,7 +290,7 @@ describe("isolated Groq final itinerary adapter", () => {
         type: "json_schema",
         json_schema: {
           name: "groq_final_itinerary_wire_response",
-          strict: true,
+          strict: false,
           schema: groqFinalItineraryWireSchema,
         },
       },
@@ -299,6 +312,7 @@ describe("isolated Groq final itinerary adapter", () => {
 
   test("returns invalid_json without repairing malformed output", async () => {
     mockFinalCompletion("```json\n{}\n```")
+    mockFinalCompletion("```json\n{}\n```")
 
     await expect(runFinal(1)).resolves.toMatchObject({
       ok: false,
@@ -310,6 +324,7 @@ describe("isolated Groq final itinerary adapter", () => {
         jsonParsed: false,
       },
     })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
   })
 
   test("returns empty_response for blank content", async () => {
@@ -330,6 +345,7 @@ describe("isolated Groq final itinerary adapter", () => {
     const invalidWireValue: Record<string, unknown> = { ...wireItinerary(1) }
     delete invalidWireValue.summary
     mockFinalCompletion(JSON.stringify(invalidWireValue))
+    mockFinalCompletion(JSON.stringify(invalidWireValue))
 
     await expect(runFinal(1)).resolves.toMatchObject({
       ok: false,
@@ -340,6 +356,7 @@ describe("isolated Groq final itinerary adapter", () => {
         runtimeValidated: false,
       },
     })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
   })
 
   test("returns schema_validation for invalid place semantics", async () => {
@@ -351,14 +368,17 @@ describe("isolated Groq final itinerary adapter", () => {
       place.name = null
     }
     mockFinalCompletion(JSON.stringify(wireValue))
+    mockFinalCompletion(JSON.stringify(wireValue))
 
     await expect(runFinal(1)).resolves.toMatchObject({
       ok: false,
       code: "schema_validation",
     })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
   })
 
   test("returns schema_validation when exact duration validation fails", async () => {
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
     mockFinalCompletion(JSON.stringify(wireItinerary(1)))
 
     await expect(runFinal(3)).resolves.toMatchObject({
@@ -371,6 +391,7 @@ describe("isolated Groq final itinerary adapter", () => {
         durationValidated: false,
       },
     })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
   })
 
   test("returns output_truncated for a length finish reason", async () => {
@@ -666,6 +687,197 @@ describe("isolated Groq final itinerary adapter", () => {
     expect(getGroqFinalMaxCompletionTokens(100)).toBe(
       GROQ_FINAL_MAX_COMPLETION_TOKENS_CAP
     )
+  })
+})
+
+describe("Groq final itinerary retry policy and model selection", () => {
+  const jsonValidateFailed = () =>
+    detailedProviderFailure({
+      message: "Failed to generate JSON.",
+      code: "json_validate_failed",
+    })
+
+  test("retries once after HTTP 400 json_validate_failed and returns the success", async () => {
+    mockFinalFailure(jsonValidateFailed())
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+
+    await expect(runFinal(1)).resolves.toMatchObject({
+      ok: true,
+      data: { response: { itinerary: [{ dayNumber: 1 }] } },
+    })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
+    expect(openAiMocks.chatCreate.mock.calls[1]?.[0]).toEqual(
+      openAiMocks.chatCreate.mock.calls[0]?.[0]
+    )
+  })
+
+  test("never performs more than one retry", async () => {
+    mockFinalFailure(jsonValidateFailed())
+    mockFinalFailure(jsonValidateFailed())
+    mockFinalFailure(jsonValidateFailed())
+
+    await expect(runFinal(1)).resolves.toMatchObject({
+      ok: false,
+      code: "provider_error",
+      diagnostic: { httpStatus: 400 },
+    })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
+  })
+
+  test("retries once after invalid JSON", async () => {
+    mockFinalCompletion("not json")
+    mockFinalCompletion(JSON.stringify(wireItinerary(2)))
+
+    await expect(runFinal(2)).resolves.toMatchObject({ ok: true })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
+  })
+
+  test("retries once after application schema validation failure", async () => {
+    const invalidWireValue: Record<string, unknown> = { ...wireItinerary(1) }
+    delete invalidWireValue.hotels
+    mockFinalCompletion(JSON.stringify(invalidWireValue))
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+
+    await expect(runFinal(1)).resolves.toMatchObject({ ok: true })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
+  })
+
+  test("still rejects a repeated invalid payload after the single retry", async () => {
+    mockFinalCompletion("not json")
+    mockFinalCompletion("still not json")
+
+    await expect(runFinal(1)).resolves.toMatchObject({
+      ok: false,
+      code: "invalid_json",
+    })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledTimes(2)
+  })
+
+  test("does not retry a json_validate_failed that indicates completion exhaustion", async () => {
+    mockFinalFailure(
+      detailedProviderFailure({
+        message: "Failed to generate JSON.",
+        code: "json_validate_failed",
+        failedGeneration:
+          "max completion tokens reached before generating a valid document",
+      })
+    )
+
+    await expect(runFinal(1)).resolves.toMatchObject({ ok: false })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
+  })
+
+  test.each([
+    ["401 authentication", () => providerFailure(401)],
+    ["402 billing", () => providerFailure(402)],
+    ["403 permission", () => providerFailure(403)],
+    ["generic 400 without json_validate_failed", () => providerFailure(400)],
+    ["500 provider", () => providerFailure(500)],
+    [
+      "429 rate limit",
+      () => new RateLimitError(429, undefined, "rate limited", new Headers()),
+    ],
+    ["SDK timeout", () => new APIConnectionTimeoutError()],
+    ["abort", () => new APIUserAbortError()],
+  ])("does not retry %s failures", async (_label, createError) => {
+    mockFinalFailure(createError())
+    mockFinalFailure(createError())
+
+    await expect(runFinal(1)).resolves.toMatchObject({ ok: false })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
+  })
+
+  test("does not retry output truncation or empty responses", async () => {
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)), "length")
+    await expect(runFinal(1)).resolves.toMatchObject({
+      ok: false,
+      code: "output_truncated",
+    })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
+
+    openAiMocks.chatCreate.mockReset()
+    mockFinalCompletion("   ")
+    await expect(runFinal(1)).resolves.toMatchObject({
+      ok: false,
+      code: "empty_response",
+    })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
+  })
+
+  test("does not retry after the caller signal has aborted", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    mockFinalCompletion("not json")
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+
+    await expect(
+      runGroqFinalItinerary(
+        { messages: finalMessages, durationDays: 1 },
+        controller.signal
+      )
+    ).resolves.toMatchObject({ ok: false, code: "invalid_json" })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
+  })
+
+  test("supports disabling the retry for exact-request-count harnesses", async () => {
+    mockFinalCompletion("not json")
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+
+    await expect(
+      runGroqFinalItinerary({
+        messages: finalMessages,
+        durationDays: 1,
+        maxRetries: 0,
+      })
+    ).resolves.toMatchObject({ ok: false, code: "invalid_json" })
+    expect(openAiMocks.chatCreate).toHaveBeenCalledOnce()
+  })
+
+  test("propagates the caller abort signal to the SDK request", async () => {
+    const controller = new AbortController()
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+
+    await runGroqFinalItinerary(
+      { messages: finalMessages, durationDays: 1 },
+      controller.signal
+    )
+
+    expect(openAiMocks.chatCreate.mock.calls[0]?.[1]).toEqual({
+      signal: controller.signal,
+      timeout: 90_000,
+    })
+  })
+
+  test("falls back to GROQ_MODEL when GROQ_ITINERARY_MODEL is unset or blank", async () => {
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+    await runFinal(1)
+    expect(getFirstChatRequest().model).toBe("unit-test-model")
+
+    openAiMocks.chatCreate.mockReset()
+    process.env.GROQ_ITINERARY_MODEL = "   "
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+    await runFinal(1)
+    expect(getFirstChatRequest().model).toBe("unit-test-model")
+  })
+
+  test("uses GROQ_ITINERARY_MODEL for final generation when configured", async () => {
+    process.env.GROQ_ITINERARY_MODEL = "unit-test-itinerary-model"
+    mockFinalCompletion(JSON.stringify(wireItinerary(1)))
+
+    await expect(runFinal(1)).resolves.toMatchObject({ ok: true })
+    expect(getFirstChatRequest().model).toBe("unit-test-itinerary-model")
+  })
+
+  test("reports only GROQ_MODEL as missing when neither model variable is set", async () => {
+    delete process.env.GROQ_MODEL
+    delete process.env.GROQ_ITINERARY_MODEL
+
+    await expect(runFinal(1)).resolves.toMatchObject({
+      ok: false,
+      code: "configuration",
+      missingVariables: ["GROQ_MODEL"],
+    })
+    expect(openAiMocks.chatCreate).not.toHaveBeenCalled()
   })
 })
 

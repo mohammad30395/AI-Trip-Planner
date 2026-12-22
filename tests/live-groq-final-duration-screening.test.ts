@@ -45,7 +45,7 @@ describe.skipIf(!runLiveDurationScreening)(
 
         providerRequestCount += 1
         const result = await runGroqFinalItinerary(
-          getDurationScreeningRequestInput(durationDays),
+          { ...getDurationScreeningRequestInput(durationDays), maxRetries: 0 },
           undefined,
           {
             observeProviderError: (metadata) => {

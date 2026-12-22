@@ -10,18 +10,38 @@ import {
   type FinalItineraryRequirements,
   type FinalItineraryResponseEnvelope,
 } from "@/lib/ai/itinerary"
+import type { FinalItineraryResponse } from "@/lib/ai/contract"
 import {
   PREMIUM_TRIP_GENERATION_FEATURE,
   getTripGenerationAccessStatus,
 } from "@/lib/billing/trip-generation-access"
+import { buildFinalItineraryMessages } from "@/lib/ai/final-itinerary-prompt"
+import {
+  getFinalItineraryErrorHttpStatus,
+  getFinalItineraryErrorMessage,
+  normalizeGroqFinalFailure,
+  normalizeOpenRouterFinalFailure,
+  resolveAiItineraryProvider,
+  type AiItineraryProvider,
+  type NormalizedFinalItineraryFailure,
+} from "@/lib/ai/final-itinerary-provider"
+import { runGroqFinalItinerary } from "@/lib/ai/groq"
 import {
   OpenRouterConfigurationError,
-  OPENROUTER_FINAL_ITINERARY_TIMEOUT_MS,
   runOpenRouterFinalItinerary,
-  type OpenRouterConversationMessage,
 } from "@/lib/ai/openrouter"
 
 export const runtime = "nodejs"
+// Vercel function ceiling for final generation. The route deadline below stays
+// under it so slow generations fail with a clean 504 envelope instead of a
+// platform-level timeout page.
+export const maxDuration = 60
+
+const FINAL_ITINERARY_ROUTE_DEADLINE_MS = 55_000
+
+type FinalGenerationOutcome =
+  | { ok: true; response: FinalItineraryResponse }
+  | ({ ok: false } & NormalizedFinalItineraryFailure)
 
 export async function POST(request: Request) {
   const authObject = await auth.protect()
@@ -47,36 +67,41 @@ export async function POST(request: Request) {
     return itineraryError("Final itinerary request is invalid.", 400, access)
   }
 
+  const provider = resolveAiItineraryProvider(process.env.AI_ITINERARY_PROVIDER)
+
   try {
     const { requirements } = parsedRequest.data
-    const result = await runOpenRouterFinalItinerary(
-      {
-        messages: buildFinalItineraryMessages(requirements),
-        maxTokens: getFinalItineraryMaxTokensForDuration(
-          requirements.durationDays
-        ),
-      },
-      AbortSignal.timeout(OPENROUTER_FINAL_ITINERARY_TIMEOUT_MS)
+    const outcome = await generateFinalItinerary(
+      provider,
+      requirements,
+      AbortSignal.any([
+        request.signal,
+        AbortSignal.timeout(FINAL_ITINERARY_ROUTE_DEADLINE_MS),
+      ])
     )
 
-    if (!result.ok) {
+    if (!outcome.ok) {
       if (process.env.NODE_ENV === "development") {
         console.warn("Final itinerary generation diagnostic", {
-          stage: "openrouter",
-          code: result.code,
+          stage: provider,
+          code: outcome.code,
         })
       }
 
+      if (outcome.code === "configuration_error") {
+        return configurationError(provider, outcome.missingVariables, access)
+      }
+
       return itineraryError(
-        "Final itinerary generation failed.",
-        result.code === "provider_timeout" ? 504 : 502,
+        getFinalItineraryErrorMessage(outcome.code),
+        getFinalItineraryErrorHttpStatus(outcome.code),
         access,
-        result.code
+        outcome.code
       )
     }
 
     const validatedItinerary = validateItineraryDuration(
-      result.data.response,
+      outcome.response,
       requirements.durationDays
     )
 
@@ -98,16 +123,7 @@ export async function POST(request: Request) {
     } satisfies FinalItineraryResponseEnvelope)
   } catch (error) {
     if (error instanceof OpenRouterConfigurationError) {
-      return NextResponse.json(
-        {
-          ok: false,
-          code: "configuration_error",
-          error: "Server OpenRouter configuration is incomplete.",
-          missingVariables: error.missingVariables,
-          access,
-        } satisfies FinalItineraryResponseEnvelope,
-        { status: 500 }
-      )
+      return configurationError("openrouter", error.missingVariables, access)
     }
 
     if (process.env.NODE_ENV === "development") {
@@ -120,44 +136,79 @@ export async function POST(request: Request) {
   }
 }
 
-function buildFinalItineraryMessages(
-  requirements: FinalItineraryRequirements
-): OpenRouterConversationMessage[] {
-  return [
+async function generateFinalItinerary(
+  provider: AiItineraryProvider,
+  requirements: FinalItineraryRequirements,
+  signal: AbortSignal
+): Promise<FinalGenerationOutcome> {
+  const messages = buildFinalItineraryMessages(requirements, provider)
+
+  if (provider === "openrouter") {
+    const result = await runOpenRouterFinalItinerary(
+      {
+        messages,
+        maxTokens: getFinalItineraryMaxTokensForDuration(
+          requirements.durationDays
+        ),
+      },
+      signal
+    )
+
+    return result.ok
+      ? { ok: true, response: result.data.response }
+      : {
+          ok: false,
+          ...normalizeOpenRouterFinalFailure({
+            code: result.code,
+            ...(result.httpStatus !== undefined
+              ? { httpStatus: result.httpStatus }
+              : {}),
+          }),
+        }
+  }
+
+  const result = await runGroqFinalItinerary(
     {
-      role: "system",
-      content: buildFinalSystemInstruction(),
+      messages,
+      durationDays: requirements.durationDays,
     },
-    {
-      role: "user",
-      content: [
-        "Generate a final itinerary from these normalized requirements.",
-        `Source: ${requirements.source}`,
-        `Destination: ${requirements.destination}`,
-        `Duration days: ${requirements.durationDays}`,
-        `Budget tier: ${requirements.budgetTier}`,
-        `Group size: ${requirements.groupSize}`,
-        `Group type: ${requirements.groupType}`,
-      ].join("\n"),
-    },
-  ]
+    signal
+  )
+
+  return result.ok
+    ? { ok: true, response: result.data.response }
+    : {
+        ok: false,
+        ...normalizeGroqFinalFailure({
+          code: result.code,
+          ...(result.diagnostic?.httpStatus !== undefined
+            ? { httpStatus: result.diagnostic.httpStatus }
+            : {}),
+          ...(result.missingVariables !== undefined
+            ? { missingVariables: result.missingVariables }
+            : {}),
+        }),
+      }
 }
 
-function buildFinalSystemInstruction() {
-  return [
-    "You are a practical trip itinerary generator.",
-    "Return only the strict final_itinerary_response JSON Schema.",
-    "Echo the normalized travelPlan exactly from the user request.",
-    "The itinerary array must contain exactly one day object per requested duration day, with sequential dayNumber values starting at 1.",
-    "Each day must include useful activities with timeWindow, timeOfDay when helpful, duration, semantic descriptions, and explicit place semantics.",
-    "For every activity, set place.kind to specific_place, generic_activity, or transport.",
-    "Use specific_place only for a real named attraction, venue, restaurant, hotel, station, terminal, or other place that can be searched by an external place provider. Put the exact proper place name in place.name and useful area/address hints in areaHint or addressHint when known.",
-    "Use generic_activity for actions such as check-in, freshen up, free time, rest, shopping without a named venue, or meals at an unspecified local eatery. For generic_activity, return place with kind only.",
-    "Use transport for intercity transfers or route movements. Put origin and destination text in originHint and destinationHint when useful, but do not pretend the transfer itself is a point of interest. For transport, do not include place.name.",
-    "Include 2 to 4 hotel recommendations with areas, addresses when available, priceTier, and estimatedPriceText.",
-    "Use estimatedPriceText for generated cost guidance only; do not claim exact prices, ratings, business availability, opening hours, or verified coordinates.",
-    "Never invent precise coordinates, provider place IDs, image URLs, photos, ratings, or availability. Never turn a generic action into a fake business. Provider enrichment will verify canonical place data later.",
-  ].join(" ")
+function configurationError(
+  provider: AiItineraryProvider,
+  missingVariables: string[] | undefined,
+  access: TripGenerationAccessStatus
+) {
+  return NextResponse.json(
+    {
+      ok: false,
+      code: "configuration_error",
+      error:
+        provider === "openrouter"
+          ? "Server OpenRouter configuration is incomplete."
+          : "Server Groq configuration is incomplete.",
+      ...(missingVariables !== undefined ? { missingVariables } : {}),
+      access,
+    } satisfies FinalItineraryResponseEnvelope,
+    { status: 500 }
+  )
 }
 
 function itineraryError(

@@ -44,7 +44,10 @@ describe.skipIf(!runLiveTargetedRepeatability)(
 
         providerRequestCount += 1
         const result = await runGroqFinalItinerary(
-          getTargetedRepeatabilityRequestInput(attemptNumber),
+          {
+            ...getTargetedRepeatabilityRequestInput(attemptNumber),
+            maxRetries: 0,
+          },
           undefined,
           {
             observeProviderError: (metadata) => {

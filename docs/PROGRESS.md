@@ -3260,3 +3260,65 @@ Next:
   durations. If four days succeeds, compare three and four days repeatedly; if
   it fails, establish three-day repeatability with two days as a control. Do
   not set a user-facing maximum or cut over the final route from this screen.
+
+## 2026-10-09 — Step 4A.4B status (partial) and final itinerary Groq cutover
+
+Branch: `fix/ai-itinerary-groq-cutover` (from clean `main` at `c86ca29`).
+
+Step 4A.4B status (partial, recorded retroactively):
+- Commit `c86ca29` (`update-4a.4b(partial)`) added only offline test-side work: the
+  targeted duration repeatability helper
+  (`tests/helpers/groq-final-targeted-repeatability.ts`), its offline tests
+  (`tests/groq-final-targeted-repeatability.test.ts`), and a separately gated live
+  harness (`tests/live-groq-final-targeted-repeatability.test.ts`, report path
+  `/tmp/groq-final-targeted-repeatability-step4a4b.jsonl`).
+- No 4A.4B live results were recorded in this repository, so no four-day bridge
+  or three-day versus four-day repeatability conclusion exists. The 4A.4A result
+  (1, 2, and 3 days passed once; one five-day `json_validate_failed`) is the
+  latest duration evidence.
+
+Cutover (this branch):
+- Diagnosis: production `/api/ai-itinerary` called OpenRouter, which failed with
+  HTTP 402 (`provider_error`, surfaced as HTTP 502). The client discarded the
+  server error code and showed one generic message.
+- `lib/ai/groq.ts`: `runGroqFinalItinerary` now sends
+  `groqFinalItineraryWireSchema` with `strict: false` (the `/api/ai-model`
+  pattern), reads an optional `GROQ_ITINERARY_MODEL` with fallback to
+  `GROQ_MODEL`, and performs at most one retry after HTTP 400
+  `json_validate_failed` (without an exhaustion signal), invalid JSON, or schema
+  validation failure. It never retries 401, 402, 429, timeout, abort,
+  truncation, or empty responses, and skips the retry when the caller signal is
+  already aborted. Request `maxRetries: 0` disables the retry; the live Groq
+  harnesses use it so their exact-request-count guarantees still hold. The
+  wire normalizer, `parseFinalItineraryResponse`, and `validateItineraryDuration`
+  remain mandatory. The token budget stays `min(4800, 1200 + 500 * days)`.
+- `lib/ai/final-itinerary-prompt.ts` (new): provider-specific prompts. The Groq
+  prompt demands JSON-only output with every nullable wire key present and asks
+  for concise output on trips of five or more days.
+- `lib/ai/final-itinerary-provider.ts` (new): `AI_ITINERARY_PROVIDER` resolution
+  (`groq` default, `openrouter` rollback, no automatic fallback) and the mapping
+  from provider failures to safe envelope codes and HTTP statuses.
+- `lib/ai/openrouter.ts`: failures now carry a sanitized `httpStatus` so 402 and
+  429 are distinguishable. `lib/ai/itinerary.ts` adds `provider_rate_limited` and
+  `provider_billing_error` to the envelope error codes.
+- `app/api/ai-itinerary/route.ts`: exports `maxDuration = 60`, uses a
+  55-second combined deadline plus `request.signal`, routes by provider, and
+  maps 402 -> 502 `provider_billing_error`, 429 -> 429 `provider_rate_limited`,
+  timeout/abort -> 504 `provider_timeout`, preserving the other codes.
+- Client: `use-create-trip-controller.ts` now parses the structured
+  `{ error, code }` envelope on non-2xx responses (falling back to HTTP status
+  for non-JSON platform errors) and `final-itinerary-error.ts` shows tailored,
+  user-safe retry messages. The confirmed brief is always preserved.
+- Tests: updated `tests/groq-final.test.ts` and `tests/ai-itinerary-route.test.ts`,
+  and added `tests/ai-itinerary-route-groq-retry.test.ts` (real Groq adapter with
+  a mocked SDK) and `tests/final-itinerary-error.test.ts`. All are mocked, so
+  `npm test` makes no live provider calls.
+- Docs: updated `ARCHITECTURE.md`, `DECISIONS.md`, and `ENVIRONMENT.md`
+  (`AI_ITINERARY_PROVIDER`, optional `GROQ_ITINERARY_MODEL`, `ARCJET_KEY` removed
+  and unused).
+- Not touched: Convex schema, Clerk auth, Geoapify, Leaflet, dependencies.
+
+Next:
+- Run the manual smoke test (1-day and 3-day trips in `/create-trip`) with the
+  Groq default, then set `AI_ITINERARY_PROVIDER` in Vercel only if rollback to
+  OpenRouter is ever needed.

@@ -38,6 +38,8 @@ type FinalItineraryErrorCode =
   | "configuration_error"
   | "provider_error"
   | "provider_timeout"
+  | "provider_rate_limited"
+  | "provider_billing_error"
   | "empty_response"
   | "invalid_json"
   | "schema_validation"
@@ -65,6 +67,8 @@ const finalItineraryErrorCodes = [
   "configuration_error",
   "provider_error",
   "provider_timeout",
+  "provider_rate_limited",
+  "provider_billing_error",
   "empty_response",
   "invalid_json",
   "schema_validation",

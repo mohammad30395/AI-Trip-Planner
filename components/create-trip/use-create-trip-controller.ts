@@ -19,6 +19,7 @@ import {
   formatUserSafeErrorMessage,
 } from "@/lib/errors/user-safe-error"
 
+import { formatFinalItineraryFailureMessage } from "./final-itinerary-error"
 import {
   buildUserMessage,
   createTripReducer,
@@ -209,18 +210,28 @@ function useCreateTripController(): CreateTripController {
         signal: controller.signal,
       })
 
-      const responseBody: unknown = await response.json()
-      const parsedResponse = parseFinalItineraryResponseEnvelope(responseBody)
-
-      if (!parsedResponse.ok) {
-        throw new Error("Final itinerary response validation failed.")
-      }
-
-      if (!response.ok) {
-        throw new Error("Final itinerary request failed.")
-      }
+      const parsedResponse = parseFinalItineraryResponseEnvelope(
+        await readJsonBody(response)
+      )
 
       if (finalRequestSequence.current !== requestId) {
+        return
+      }
+
+      if (!response.ok || !parsedResponse.ok) {
+        // Surface the structured `{ error, code }` envelope instead of
+        // collapsing every failure into one generic message. The confirmed
+        // brief stays in state so the user can retry without re-entering it.
+        dispatch({
+          type: "finalGenerationFailed",
+          error: formatFinalItineraryFailureMessage({
+            status: response.status,
+            ...(!parsedResponse.ok && parsedResponse.code !== undefined
+              ? { code: parsedResponse.code }
+              : {}),
+            reason: "ResponseInvalid",
+          }),
+        })
         return
       }
 
@@ -241,19 +252,9 @@ function useCreateTripController(): CreateTripController {
 
       dispatch({
         type: "finalGenerationFailed",
-        error: formatUserSafeErrorMessage(
-          createUserSafeError({
-            code: "model_output_invalid",
-            title: "Itinerary generation unavailable",
-            message:
-              "Your confirmed brief is preserved. Retry generation without re-entering the trip details.",
-            retry: "same_stage",
-            diagnostic: {
-              source: "ai-itinerary",
-              reason: error instanceof Error ? error.name : "UnknownError",
-            },
-          })
-        ),
+        error: formatFinalItineraryFailureMessage({
+          reason: error instanceof Error ? error.name : "UnknownError",
+        }),
       })
     } finally {
       if (finalRequestSequence.current === requestId) {
@@ -376,6 +377,15 @@ function useCreateTripController(): CreateTripController {
         ...state.requirements,
         source: value.trim(),
       }),
+  }
+}
+
+async function readJsonBody(response: Response): Promise<unknown> {
+  try {
+    return await response.json()
+  } catch {
+    // Platform error pages (for example a gateway timeout) are not JSON.
+    return null
   }
 }
 

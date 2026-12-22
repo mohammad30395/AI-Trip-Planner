@@ -24,6 +24,7 @@ const GROQ_CONVERSATION_TIMEOUT_MS = 30_000
 const GROQ_SMOKE_TIMEOUT_MS = GROQ_CONVERSATION_TIMEOUT_MS
 const GROQ_FINAL_ITINERARY_TIMEOUT_MS = 90_000
 const GROQ_FINAL_MAX_COMPLETION_TOKENS_CAP = 4_800
+const GROQ_FINAL_MAX_RETRIES = 1
 
 const groqStrictCapabilitySchema = {
   type: "object",
@@ -167,6 +168,13 @@ type GroqFinalItineraryRequest = {
   messages: GroqConversationMessage[]
   durationDays: number
   maxCompletionTokens?: number
+  /**
+   * Bounded retries for transient generation failures only (HTTP 400
+   * `json_validate_failed`, invalid JSON, or application schema validation).
+   * Defaults to one retry. Authentication, billing, rate-limit, timeout, and
+   * abort failures are never retried.
+   */
+  maxRetries?: 0 | 1
 }
 
 type GroqFinalProviderErrorCategory =
@@ -231,10 +239,14 @@ type GroqStructuredOutput = {
   modelReturned: boolean
 }
 
-function getGroqConfig(): GroqCallResult<GroqConfig> {
+function getGroqConfig(
+  preferredModel?: string
+): GroqCallResult<GroqConfig> {
   const missingVariables: string[] = []
   const apiKey = process.env.GROQ_API_KEY
-  const model = process.env.GROQ_MODEL
+  const model = preferredModel?.trim()
+    ? preferredModel
+    : process.env.GROQ_MODEL
 
   if (!apiKey?.trim()) {
     missingVariables.push("GROQ_API_KEY")
@@ -310,7 +322,7 @@ async function runGroqFinalItinerary(
   signal?: AbortSignal,
   diagnosticOptions?: GroqFinalDiagnosticOptions
 ): Promise<GroqCallResult<GroqFinalItineraryResult>> {
-  const config = getGroqConfig()
+  const config = getGroqConfig(process.env.GROQ_ITINERARY_MODEL)
 
   if (!config.ok) {
     return {
@@ -319,18 +331,87 @@ async function runGroqFinalItinerary(
     }
   }
 
-  const client = createGroqClient(config.data, GROQ_FINAL_ITINERARY_TIMEOUT_MS)
+  const maxRetries = Math.min(
+    GROQ_FINAL_MAX_RETRIES,
+    Math.max(0, request.maxRetries ?? GROQ_FINAL_MAX_RETRIES)
+  )
+  let attemptCount = 0
+
+  while (true) {
+    attemptCount += 1
+
+    let providerError: GroqFinalProviderErrorMetadata | undefined
+    const result = await attemptGroqFinalItinerary(
+      config.data,
+      request,
+      signal,
+      {
+        observeProviderError: (metadata) => {
+          providerError = metadata
+
+          try {
+            diagnosticOptions?.observeProviderError?.(metadata)
+          } catch {
+            // A local diagnostic observer must never change adapter behavior.
+          }
+        },
+      }
+    )
+
+    if (
+      result.ok ||
+      attemptCount > maxRetries ||
+      signal?.aborted === true ||
+      !isRetryableGroqFinalFailure(result, providerError)
+    ) {
+      return result
+    }
+  }
+}
+
+/**
+ * Only transient generation failures are retried: a Groq HTTP 400
+ * `json_validate_failed` (without a completion-exhaustion signal), unparseable
+ * JSON, or an application schema/duration validation failure. Authentication,
+ * billing, rate-limit, timeout, abort, truncation, and every other provider
+ * failure are returned immediately.
+ */
+function isRetryableGroqFinalFailure(
+  failure: GroqFailure,
+  providerError: GroqFinalProviderErrorMetadata | undefined
+) {
+  if (failure.code === "invalid_json" || failure.code === "schema_validation") {
+    return true
+  }
+
+  return (
+    failure.code === "provider_error" &&
+    providerError?.httpStatus === 400 &&
+    providerError.category === "JSON_GENERATION_VALIDATION_FAILED"
+  )
+}
+
+async function attemptGroqFinalItinerary(
+  config: GroqConfig,
+  request: GroqFinalItineraryRequest,
+  signal: AbortSignal | undefined,
+  diagnosticOptions: GroqFinalDiagnosticOptions
+): Promise<GroqCallResult<GroqFinalItineraryResult>> {
+  const client = createGroqClient(config, GROQ_FINAL_ITINERARY_TIMEOUT_MS)
 
   try {
     const completionRequest = client.chat.completions.create(
       {
-        model: config.data.model,
+        model: config.model,
         messages: request.messages,
         response_format: {
           type: "json_schema",
           json_schema: {
             name: "groq_final_itinerary_wire_response",
-            strict: true,
+            // Matches the proven /api/ai-model pattern: Groq guides generation
+            // with the schema while the application runtime parser remains the
+            // authoritative validator.
+            strict: false,
             schema: groqFinalItineraryWireSchema,
           },
         },
@@ -480,7 +561,7 @@ async function runGroqFinalItinerary(
     }
   } catch (error) {
     safelyObserveGroqFinalProviderError(
-      diagnosticOptions?.observeProviderError,
+      diagnosticOptions.observeProviderError,
       error
     )
     return normalizeGroqError(error, "PROVIDER_REQUEST")
@@ -1451,6 +1532,7 @@ export {
   GROQ_CONVERSATION_TIMEOUT_MS,
   GROQ_FINAL_ITINERARY_TIMEOUT_MS,
   GROQ_FINAL_MAX_COMPLETION_TOKENS_CAP,
+  GROQ_FINAL_MAX_RETRIES,
   GROQ_SMOKE_TIMEOUT_MS,
   type GroqCallResult,
   type GroqConversationMessage,
