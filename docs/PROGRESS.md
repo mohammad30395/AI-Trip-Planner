@@ -3322,3 +3322,34 @@ Next:
 - Run the manual smoke test (1-day and 3-day trips in `/create-trip`) with the
   Groq default, then set `AI_ITINERARY_PROVIDER` in Vercel only if rollback to
   OpenRouter is ever needed.
+
+
+## 2026-12-23 — Multi-Provider Chunked Itinerary Engine (Step 1 of 3: Dynamic 5-Provider Pool)
+
+Branch: `feat/multi-provider-chunked-itinerary` (from clean `main` at `442e72e`).
+
+Completed in Step 1:
+- Added server-only `lib/ai/provider-pool.ts` implementing dynamic multi-provider
+  slot discovery (`getConfiguredPoolProviders`), deterministic round-robin
+  candidate rotation with optional `preferredProvider` priority hints
+  (`orderPoolCandidates`), safe markdown code-fence stripping
+  (`stripJsonCodeFences`), and resilient JSON execution
+  (`runPooledJsonCompletion`) using the existing `openai` SDK with zero new
+  dependencies.
+- Supported OpenAI-compatible free-tier pool providers auto-enabled solely when
+  their required server environment variables are non-empty:
+  `gemini` (plus optional distinct `gemini-fallback` slot via
+  `GEMINI_FALLBACK_MODEL`), `groq` (`max_completion_tokens`), `openrouter`
+  (without `provider.require_parameters`), `cloudflare` (`CLOUDFLARE_ACCOUNT_ID`
+  + `CLOUDFLARE_API_KEY`), `cohere`, and optional `huggingface`.
+- Enforced single-attempt-per-slot bounding, immediate stop on caller
+  `AbortSignal`, runtime validation via caller `validate(parsed)`, sanitized
+  per-attempt diagnostics (`{ provider, slotId, model, status?, code }`), and
+  typed `ProviderPoolError` aggregate error codes (`configuration_error`,
+  `provider_rate_limited`, `provider_timeout`, `provider_billing_error`,
+  `provider_error`) with zero secret/header/body leakage.
+- Added 12 deterministic unit tests in `tests/provider-pool.test.ts` (zero live
+  network calls) and documented the new server-only environment variable names
+  in `docs/ENVIRONMENT.md`.
+- Left Convex, Clerk, Geoapify, Leaflet, `/api/ai-model`, and `/api/ai-itinerary`
+  untouched pending Step 2 and Step 3 integration.
