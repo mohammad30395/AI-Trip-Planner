@@ -3393,3 +3393,36 @@ Completed in Step 2:
   untouched pending Step 3.
 - Added deterministic mocked Vitest suites in `tests/itinerary-chunks.test.ts`
   and `tests/ai-itinerary-chunked-routes.test.ts` (zero live provider calls).
+
+
+## 2026-12-23 — Multi-Provider Chunked Itinerary Engine (Step 3 of 3: Client Orchestrator, Partial Retry & 1–10 Day UX)
+
+Branch: `feat/multi-provider-chunked-itinerary` (on top of Step 2 commit `710b5ba`).
+
+Completed in Step 3:
+- Aligned `/create-trip` duration UX and validation to `1..10` days in
+  `components/create-trip/create-trip-flow.ts` and
+  `components/create-trip/generative-ui.tsx` (quick presets `1, 3, 5, 7, 10`
+  days, stepper + numeric input bounded `1..10` with `"Up to 10 days supported"`
+  helper text, and clear inline validation when `> 10` days is entered).
+- Added client chunked orchestrator `components/create-trip/chunked-generation.ts`
+  and wired `components/create-trip/use-create-trip-controller.ts` to run
+  `POST /api/ai-itinerary/outline` followed by sequential 1-to-2-day
+  `POST /api/ai-itinerary/chunk` calls, reusing `planItineraryChunkSlices`,
+  `extractUsedPlaceNamesFromDays`, `parseOutlineResponseEnvelope`,
+  `parseChunkResponseEnvelope`, and `assembleChunkedItinerary` directly from
+  `lib/ai/itinerary-chunks.ts`.
+- Implemented `ChunkedGenerationCheckpoint` keyed by confirmed-brief fingerprint
+  so partial failures preserve `partialOutline`, `access`, and completed day
+  slices, display a clear resume note (e.g., `"Outline & Days 1–4 saved — Retry will resume from Days 5–6"`),
+  resume strictly from the failed step on retry, guard against double-submit,
+  abort/clear checkpoints on `Start Over` or brief edits, and pass the assembled
+  `FinalItineraryResponse` into the existing idempotent Convex save and
+  `/view-trip/[tripId]` redirect flow.
+- Added truthful live step status and an accessible `role="progressbar"` in
+  `components/create-trip/generative-ui.tsx`, surfaced live status in
+  `components/create-trip/trip-preview-panel.tsx`, and fixed vertical clipping on
+  both the left-panel action buttons and the 5-card trip brief summary row.
+- Added deterministic mocked unit coverage in `tests/chunked-generation.test.ts`
+  and updated `tests/create-trip-flow.test.ts`, `docs/ARCHITECTURE.md`,
+  `docs/DECISIONS.md`, and `docs/PROGRESS.md` (zero live provider calls).

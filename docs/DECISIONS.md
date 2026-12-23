@@ -181,3 +181,37 @@
   returns a platform timeout page for slow generations.
 - Arcjet was removed earlier. `ARCJET_KEY` is unused and must not be referenced.
 
+
+## 2026 Multi-Provider Pool & 10-Day Chunked Itinerary Engine
+
+- Support up to 10-day trip generation reliably across free-tier LLM quotas by
+  splitting `/create-trip` final generation into `POST /api/ai-itinerary/outline`
+  (master summary, hotels, notes, and `1..N` day outlines) followed by
+  sequential 1-to-2-day `POST /api/ai-itinerary/chunk` calls.
+- Back both chunked routes with the server-only multi-provider execution pool in
+  `lib/ai/provider-pool.ts`, auto-enabling configured providers from server
+  environment variables (`gemini` + optional distinct `gemini-fallback` model
+  bucket, `groq`, `openrouter`, `cloudflare`, `cohere`, and optional
+  `huggingface`) using the existing `openai` SDK.
+- Supersede the earlier single-provider no-fallback restriction specifically for
+  pooled itinerary outline/chunk generation: `/outline` prefers `gemini` first
+  and falls back across active pool slots, while `/chunk` rotates starting at
+  `preferredSlotIndex = chunkIndex + 1` for round-robin load spreading with
+  automatic single-pass fallback across active slots (never retrying the same
+  slot twice in one pooled call, and stopping immediately if the caller
+  `AbortSignal` aborts). Conversational `/api/ai-model` remains on Groq with its
+  existing deterministic fallback, and legacy `/api/ai-itinerary` remains
+  intact.
+- Use `response_format: { type: "json_object" }` with markdown fence stripping
+  for cross-provider compatibility while keeping runtime contract validation
+  (`validateItineraryOutlineResponse`, `validateItineraryChunkResponse`,
+  `parseFinalItineraryResponse`, and `validateItineraryDuration`) strictly
+  authoritative and forbidding AI-invented coordinates, place IDs, image URLs,
+  or ratings.
+- Enforce the `1..10`-day duration cap cleanly at the `/create-trip` UI/flow and
+  chunked route boundaries without altering `lib/ai/contract.ts`, Convex
+  schemas, Geoapify enrichment, or Leaflet map contracts.
+- Checkpoint `partialOutline`, `access`, and completed 2-day chunks in the
+  Create Trip controller by confirmed-brief fingerprint so retrying after a
+  transient failure resumes from the exact failed step and resets cleanly on
+  brief edits or `Start Over`.

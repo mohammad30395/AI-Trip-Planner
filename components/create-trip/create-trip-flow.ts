@@ -14,8 +14,18 @@ import type {
   FinalItineraryRequirements,
   TripGenerationAccessStatus,
 } from "@/lib/ai/itinerary"
+import {
+  MAX_CHUNKED_DURATION_DAYS,
+  MIN_CHUNKED_DURATION_DAYS,
+} from "@/lib/ai/itinerary-chunks"
+
+import type { ChunkedGenerationProgress } from "./chunked-generation"
 
 export type { BudgetTier, GroupType } from "@/lib/ai/contract"
+
+export const MIN_CREATE_TRIP_DURATION_DAYS = MIN_CHUNKED_DURATION_DAYS
+export const MAX_CREATE_TRIP_DURATION_DAYS = MAX_CHUNKED_DURATION_DAYS
+export const durationPresetOptions = [1, 3, 5, 7, 10] as const
 
 export type MessageRole = "assistant" | "user"
 
@@ -59,6 +69,8 @@ export type CreateTripState = {
   isSavingTrip: boolean
   error: string | null
   finalError: string | null
+  partialRetryNote: string | null
+  generationProgress: ChunkedGenerationProgress | null
   generationAccess: TripGenerationAccessStatus | null
   saveError: string | null
   finalItinerary: FinalItineraryResponse | null
@@ -81,12 +93,25 @@ export type CreateTripAction =
   | { type: "markReadyForFinal" }
   | { type: "finalGenerationStarted" }
   | {
+      type: "finalGenerationProgressUpdated"
+      progress: ChunkedGenerationProgress
+      access?: TripGenerationAccessStatus | null
+    }
+  | {
       type: "finalGenerationSucceeded"
       itinerary: FinalItineraryResponse
       access: TripGenerationAccessStatus
     }
-  | { type: "finalGenerationFailed"; error: string }
-  | { type: "saveTripStarted" }
+  | {
+      type: "finalGenerationFailed"
+      error: string
+      partialRetryNote?: string | null
+      access?: TripGenerationAccessStatus | null
+    }
+  | {
+      type: "saveTripStarted"
+      progress?: ChunkedGenerationProgress | null
+    }
   | { type: "saveTripSucceeded"; tripId: string }
   | { type: "saveTripFailed"; error: string }
   | { type: "reset" }
@@ -141,6 +166,8 @@ export const initialCreateTripState: CreateTripState = {
   isSavingTrip: false,
   error: null,
   finalError: null,
+  partialRetryNote: null,
+  generationProgress: null,
   generationAccess: null,
   saveError: null,
   finalItinerary: null,
@@ -246,14 +273,24 @@ export function createTripReducer(
         ...state,
         isGeneratingFinal: true,
         finalError: null,
-        generationAccess: null,
+        partialRetryNote: null,
         saveError: null,
+      }
+    case "finalGenerationProgressUpdated":
+      return {
+        ...state,
+        generationProgress: action.progress,
+        ...(action.access !== undefined && action.access !== null
+          ? { generationAccess: action.access }
+          : {}),
       }
     case "finalGenerationSucceeded":
       return {
         ...state,
         isGeneratingFinal: false,
         finalError: null,
+        partialRetryNote: null,
+        generationProgress: null,
         generationAccess: action.access,
         finalItinerary: action.itinerary,
         isSavingTrip: false,
@@ -264,19 +301,26 @@ export function createTripReducer(
       return {
         ...state,
         isGeneratingFinal: false,
+        generationProgress: null,
         finalError: action.error,
-        generationAccess: null,
+        partialRetryNote: action.partialRetryNote ?? null,
+        generationAccess:
+          action.access !== undefined ? action.access : state.generationAccess,
       }
     case "saveTripStarted":
       return {
         ...state,
         isSavingTrip: true,
         saveError: null,
+        ...(action.progress !== undefined
+          ? { generationProgress: action.progress }
+          : {}),
       }
     case "saveTripSucceeded":
       return {
         ...state,
         isSavingTrip: false,
+        generationProgress: null,
         saveError: null,
         savedTripId: action.tripId,
       }
@@ -284,6 +328,7 @@ export function createTripReducer(
       return {
         ...state,
         isSavingTrip: false,
+        generationProgress: null,
         saveError: action.error,
       }
     case "reset":
@@ -380,6 +425,15 @@ export function getStepFromSelector(
   selector: UISelector,
   requirements: TripRequirements
 ): TripRequirementStep {
+  if (
+    (selector === "review" || selector === "final") &&
+    requirements.durationDays !== null &&
+    (requirements.durationDays < MIN_CREATE_TRIP_DURATION_DAYS ||
+      requirements.durationDays > MAX_CREATE_TRIP_DURATION_DAYS)
+  ) {
+    return "duration"
+  }
+
   if (selector === "final") {
     return areRequirementsComplete(requirements) ? "readyForFinal" : "review"
   }
@@ -401,8 +455,8 @@ export function areRequirementsComplete(
     requirements.source.trim().length > 0 &&
     requirements.destination.trim().length > 0 &&
     requirements.durationDays !== null &&
-    requirements.durationDays >= 1 &&
-    requirements.durationDays <= 30 &&
+    requirements.durationDays >= MIN_CREATE_TRIP_DURATION_DAYS &&
+    requirements.durationDays <= MAX_CREATE_TRIP_DURATION_DAYS &&
     requirements.budgetTier !== null &&
     requirements.groupSize !== null &&
     requirements.groupSize >= 1 &&
@@ -425,10 +479,16 @@ export function validateCurrentStep(
       )
     case "duration":
       if (requirements.durationDays === null) {
-        return "Enter a duration between 1 and 30 days."
+        return "Enter a duration between 1 and 10 days."
       }
-      if (requirements.durationDays < 1 || requirements.durationDays > 30) {
-        return "Duration must be between 1 and 30 days."
+      if (
+        !Number.isInteger(requirements.durationDays) ||
+        requirements.durationDays < MIN_CREATE_TRIP_DURATION_DAYS
+      ) {
+        return "Duration must be between 1 and 10 days."
+      }
+      if (requirements.durationDays > MAX_CREATE_TRIP_DURATION_DAYS) {
+        return "Up to 10 days are supported. Choose a duration between 1 and 10 days."
       }
       return null
     case "budget":
@@ -445,6 +505,13 @@ export function validateCurrentStep(
       }
       return null
     case "review":
+      if (
+        requirements.durationDays !== null &&
+        requirements.durationDays > MAX_CREATE_TRIP_DURATION_DAYS
+      ) {
+        return "Up to 10 days are supported. Choose a duration between 1 and 10 days."
+      }
+      return null
     case "readyForFinal":
       return null
   }

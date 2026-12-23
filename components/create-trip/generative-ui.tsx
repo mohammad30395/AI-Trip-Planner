@@ -28,8 +28,12 @@ import type { FinalItineraryResponse } from "@/lib/ai/contract"
 import type { TripGenerationAccessStatus } from "@/lib/ai/itinerary"
 import { cn } from "@/lib/utils"
 
+import type { ChunkedGenerationProgress } from "./chunked-generation"
 import {
+  MAX_CREATE_TRIP_DURATION_DAYS,
+  MIN_CREATE_TRIP_DURATION_DAYS,
   budgetOptions,
+  durationPresetOptions,
   formatBudget,
   formatGroupType,
   groupTypeOptions,
@@ -124,6 +128,8 @@ type RenderGenerativeUIProps = {
   finalError: string | null
   finalItinerary: FinalItineraryResponse | null
   generationAccess: TripGenerationAccessStatus | null
+  generationProgress?: ChunkedGenerationProgress | null
+  partialRetryNote?: string | null
   isGeneratingFinal: boolean
   isSavingTrip: boolean
   saveError: string | null
@@ -135,6 +141,8 @@ function renderGenerativeUI({
   finalError,
   finalItinerary,
   generationAccess,
+  generationProgress = null,
+  partialRetryNote = null,
   isGeneratingFinal,
   isSavingTrip,
   saveError,
@@ -219,6 +227,8 @@ function renderGenerativeUI({
           disabled={disabled}
           error={finalError}
           access={generationAccess}
+          progress={generationProgress}
+          partialRetryNote={partialRetryNote}
           isGenerating={isGeneratingFinal}
           isSaving={isSavingTrip}
           itinerary={finalItinerary}
@@ -331,36 +341,62 @@ function DurationSelectionUI({
   const inputId = useId()
   const helperId = `${inputId}-helper`
   const errorId = `${inputId}-error`
-  const [draft, setDraft] = useState(value?.toString() ?? "4")
+  const initialDays =
+    value !== null &&
+    value >= MIN_CREATE_TRIP_DURATION_DAYS &&
+    value <= MAX_CREATE_TRIP_DURATION_DAYS
+      ? value
+      : 5
+  const [draft, setDraft] = useState(
+    value !== null ? value.toString() : initialDays.toString()
+  )
   const [error, setError] = useState<string | null>(null)
   const parsedDraft = Number(draft)
   const hasValidDraft = draft.trim().length > 0 && Number.isInteger(parsedDraft)
-  const canDecrease = hasValidDraft && parsedDraft > 1
-  const canIncrease = hasValidDraft && parsedDraft < 30
+  const canDecrease =
+    hasValidDraft && parsedDraft > MIN_CREATE_TRIP_DURATION_DAYS
+  const canIncrease =
+    hasValidDraft && parsedDraft < MAX_CREATE_TRIP_DURATION_DAYS
 
   function adjustDuration(delta: number) {
-    const current = hasValidDraft ? parsedDraft : 4
-    const next = Math.min(30, Math.max(1, current + delta))
+    const current = hasValidDraft ? parsedDraft : initialDays
+    const next = Math.min(
+      MAX_CREATE_TRIP_DURATION_DAYS,
+      Math.max(MIN_CREATE_TRIP_DURATION_DAYS, current + delta)
+    )
 
     setDraft(next.toString())
     setError(null)
   }
 
+  function selectPreset(days: number) {
+    setDraft(days.toString())
+    setError(null)
+  }
+
   return (
     <form
+      noValidate
       className="grid gap-4"
       onSubmit={(event) => {
         event.preventDefault()
 
-        const parsedDuration = Number(draft)
+        const trimmed = draft.trim()
+        const parsedDuration = Number(trimmed)
 
-        if (!Number.isInteger(parsedDuration) || parsedDuration < 1) {
-          setError("Enter a whole number of days.")
+        if (
+          trimmed.length === 0 ||
+          !Number.isInteger(parsedDuration) ||
+          parsedDuration < MIN_CREATE_TRIP_DURATION_DAYS
+        ) {
+          setError("Enter a whole number of days from 1 to 10.")
           return
         }
 
-        if (parsedDuration > 30) {
-          setError("Duration must be 30 days or fewer.")
+        if (parsedDuration > MAX_CREATE_TRIP_DURATION_DAYS) {
+          setError(
+            `Up to ${MAX_CREATE_TRIP_DURATION_DAYS} days are supported. Enter a duration between ${MIN_CREATE_TRIP_DURATION_DAYS} and ${MAX_CREATE_TRIP_DURATION_DAYS} days.`
+          )
           return
         }
 
@@ -375,8 +411,35 @@ function DurationSelectionUI({
             <span>How many days do you want to travel?</span>
           </div>
           <p className="app-muted mt-1 text-xs" id={helperId}>
-            Choose 1 to 30 days.
+            Up to 10 days supported — pick a preset or enter 1 to 10 days.
           </p>
+        </div>
+
+        <div
+          className="flex flex-wrap items-center justify-center gap-2"
+          role="group"
+          aria-label="Quick trip duration presets"
+        >
+          {durationPresetOptions.map((presetDays) => {
+            const isSelected = hasValidDraft && parsedDraft === presetDays
+
+            return (
+              <button
+                key={presetDays}
+                type="button"
+                aria-pressed={isSelected}
+                disabled={disabled}
+                onClick={() => selectPreset(presetDays)}
+                className={cn(
+                  "app-focus-ring rounded-full border bg-background px-3 py-1.5 text-xs font-semibold transition-colors hover:border-primary/40 hover:bg-accent disabled:pointer-events-none disabled:opacity-50",
+                  isSelected &&
+                    "border-primary bg-primary text-primary-foreground hover:bg-primary/90"
+                )}
+              >
+                {presetDays} {presetDays === 1 ? "day" : "days"}
+              </button>
+            )
+          })}
         </div>
 
         <div className="flex w-full max-w-sm items-center justify-center gap-3">
@@ -404,8 +467,8 @@ function DurationSelectionUI({
                 className="h-9 w-16 border-0 bg-transparent px-0 text-center text-2xl font-bold shadow-none focus-visible:ring-0"
                 disabled={disabled}
                 inputMode="numeric"
-                min={1}
-                max={30}
+                min={MIN_CREATE_TRIP_DURATION_DAYS}
+                max={MAX_CREATE_TRIP_DURATION_DAYS}
                 placeholder="5"
                 type="number"
                 value={draft}
@@ -664,6 +727,8 @@ type FinalItineraryUIProps = {
   disabled: boolean
   error: string | null
   access: TripGenerationAccessStatus | null
+  progress: ChunkedGenerationProgress | null
+  partialRetryNote: string | null
   itinerary: FinalItineraryResponse | null
   isGenerating: boolean
   isSaving: boolean
@@ -678,6 +743,8 @@ function FinalItineraryUI({
   disabled,
   error,
   access,
+  progress,
+  partialRetryNote,
   itinerary,
   isGenerating,
   isSaving,
@@ -705,7 +772,7 @@ function FinalItineraryUI({
         : "Generate Itinerary"
 
   return (
-    <div className="grid gap-4 rounded-[var(--app-card-radius)] border bg-soft-surface/70 p-4">
+    <div className="grid gap-4 rounded-[var(--app-card-radius)] border bg-soft-surface/70 p-4 pb-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <p className="flex items-center gap-2 text-sm font-medium text-primary">
@@ -720,90 +787,106 @@ function FinalItineraryUI({
         {access !== null ? <AccessStatusBadge access={access} /> : null}
       </div>
 
-      <FinalTransitionStatus state={presentationState} />
+      <FinalTransitionStatus progress={progress} state={presentationState} />
+
+      {presentationState === "generationError" && partialRetryNote !== null ? (
+        <PartialProgressSavedNotice note={partialRetryNote} />
+      ) : null}
 
       {presentationState === "generationError" && error !== null ? (
         <GenerationErrorNotice message={error} />
       ) : null}
 
       {!hasItinerary ? (
-        <Button
-          className="w-full sm:w-fit"
-          disabled={disabled || isGenerating || isSaving}
-          type="button"
-          onClick={onGenerate}
-        >
-          {isGenerating ? (
-            <LoaderCircle className="animate-spin" aria-hidden="true" />
-          ) : (
-            <Sparkles aria-hidden="true" />
-          )}
-          {generationButtonLabel}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+          <Button
+            className="w-full sm:w-auto"
+            disabled={disabled || isGenerating || isSaving}
+            type="button"
+            onClick={onGenerate}
+          >
+            {isGenerating ? (
+              <LoaderCircle className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Sparkles aria-hidden="true" />
+            )}
+            {generationButtonLabel}
+          </Button>
+          <Button
+            className="w-full sm:w-auto"
+            disabled={disabled || isGenerating || isSaving}
+            type="button"
+            variant="outline"
+            onClick={onReset}
+          >
+            <Plane aria-hidden="true" />
+            Start Another Brief
+          </Button>
+        </div>
       ) : (
         <>
           <GeneratedItinerary itinerary={itinerary} />
           {saveError !== null ? <SaveErrorNotice message={saveError} /> : null}
-          <Button
-            className="w-full sm:w-fit"
-            disabled={disabled || isSaving || hasSavedTrip}
-            type="button"
-            onClick={onSave}
-          >
-            {isSaving ? (
-              <LoaderCircle className="animate-spin" aria-hidden="true" />
-            ) : hasSavedTrip ? (
-              <Check aria-hidden="true" />
-            ) : (
+          <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+            <Button
+              className="w-full sm:w-auto"
+              disabled={disabled || isSaving || hasSavedTrip}
+              type="button"
+              onClick={onSave}
+            >
+              {isSaving ? (
+                <LoaderCircle className="animate-spin" aria-hidden="true" />
+              ) : hasSavedTrip ? (
+                <Check aria-hidden="true" />
+              ) : (
+                <Plane aria-hidden="true" />
+              )}
+              {hasSavedTrip
+                ? "Saved"
+                : isSaving
+                  ? "Saving Trip..."
+                  : saveError === null
+                    ? "Save Trip"
+                    : "Retry Save"}
+            </Button>
+            <Button
+              className="w-full sm:w-auto"
+              disabled={disabled || isGenerating || isSaving || hasSavedTrip}
+              type="button"
+              variant="outline"
+              onClick={onGenerate}
+            >
+              <Sparkles aria-hidden="true" />
+              {isGenerating ? "Regenerating..." : "Retry Generation"}
+            </Button>
+            <Button
+              className="w-full sm:w-auto"
+              disabled={disabled || isGenerating || isSaving}
+              type="button"
+              variant="outline"
+              onClick={onReset}
+            >
               <Plane aria-hidden="true" />
-            )}
-            {hasSavedTrip
-              ? "Saved"
-              : isSaving
-                ? "Saving Trip..."
-                : saveError === null
-                  ? "Save Trip"
-                  : "Retry Save"}
-          </Button>
+              Start Another Brief
+            </Button>
+          </div>
         </>
       )}
-
-      <div className="flex flex-col gap-2 sm:flex-row">
-        {itinerary !== null ? (
-          <Button
-            className="w-full sm:w-fit"
-            disabled={disabled || isGenerating || isSaving || hasSavedTrip}
-            type="button"
-            variant="outline"
-            onClick={onGenerate}
-          >
-            <Sparkles aria-hidden="true" />
-            {isGenerating ? "Regenerating..." : "Retry Generation"}
-          </Button>
-        ) : null}
-        <Button
-          className="w-full sm:w-fit"
-          disabled={disabled || isGenerating || isSaving}
-          type="button"
-          variant="outline"
-          onClick={onReset}
-        >
-          <Plane aria-hidden="true" />
-          Start Another Brief
-        </Button>
-      </div>
     </div>
   )
 }
 
 function FinalTransitionStatus({
+  progress,
   state,
 }: {
+  progress: ChunkedGenerationProgress | null
   state: FinalPresentationState
 }) {
   const config = getFinalTransitionConfig(state)
   const Icon = config.icon
   const isLive = state === "generating" || state === "saving"
+  const activeProgress = isLive ? progress : null
 
   return (
     <div
@@ -828,9 +911,62 @@ function FinalTransitionStatus({
       <div>
         <p className="font-semibold text-foreground">{config.title}</p>
         <p className="app-muted mt-1 text-sm leading-6">
-          {config.description}
+          {activeProgress !== null
+            ? activeProgress.statusLabel
+            : config.description}
         </p>
       </div>
+      {activeProgress !== null ? (
+        <GenerationProgressBar progress={activeProgress} />
+      ) : null}
+    </div>
+  )
+}
+
+function GenerationProgressBar({
+  progress,
+}: {
+  progress: ChunkedGenerationProgress
+}) {
+  const safeMax = Math.max(1, progress.totalSteps)
+  const safeNow = Math.min(safeMax, Math.max(0, progress.completedSteps))
+  const activeStepNumber = Math.min(safeMax, safeNow + 1)
+  const widthPercent = Math.max(
+    10,
+    Math.min(100, Math.round((safeNow / safeMax) * 100))
+  )
+
+  return (
+    <div className="grid gap-2 pt-1 text-left">
+      <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+        <span className="min-w-0 truncate">{progress.statusLabel}</span>
+        <span className="shrink-0 tabular-nums">
+          Step {activeStepNumber} of {safeMax}
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label="Itinerary generation progress"
+        aria-valuemin={0}
+        aria-valuemax={safeMax}
+        aria-valuenow={safeNow}
+        aria-valuetext={`${progress.statusLabel} (${safeNow} of ${safeMax} steps completed)`}
+        className="h-2.5 w-full overflow-hidden rounded-full bg-muted"
+      >
+        <div
+          className="h-full rounded-full bg-primary transition-[width] duration-300 ease-out"
+          style={{ width: `${widthPercent}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
+function PartialProgressSavedNotice({ note }: { note: string }) {
+  return (
+    <div className="flex items-start gap-2.5 rounded-[var(--app-control-radius)] border border-primary/30 bg-primary/10 px-3.5 py-2.5 text-xs font-medium text-foreground">
+      <Check className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+      <span className="min-w-0 leading-5">{note}</span>
     </div>
   )
 }

@@ -6,8 +6,9 @@ import { useAuth } from "@clerk/nextjs"
 import { useConvexAuth, useMutation } from "convex/react"
 
 import { api } from "@/convex/_generated/api"
+import type { FinalItineraryResponse } from "@/lib/ai/contract"
 import { parseTripConversationResponseEnvelope } from "@/lib/ai/conversation"
-import { parseFinalItineraryResponseEnvelope } from "@/lib/ai/itinerary"
+import type { FinalItineraryRequirements } from "@/lib/ai/itinerary"
 import { toStoredFinalItineraryPayload } from "@/lib/ai/itinerary-storage"
 import {
   formatSaveTripMutationError,
@@ -19,6 +20,13 @@ import {
   formatUserSafeErrorMessage,
 } from "@/lib/errors/user-safe-error"
 
+import {
+  buildBriefFingerprint,
+  buildSavingProgress,
+  getCheckpointPreservationNote,
+  runChunkedItineraryGeneration,
+  type ChunkedGenerationCheckpoint,
+} from "./chunked-generation"
 import { formatFinalItineraryFailureMessage } from "./final-itinerary-error"
 import {
   buildUserMessage,
@@ -61,7 +69,9 @@ function useCreateTripController(): CreateTripController {
   const saveGeneratedTrip = useMutation(api.trips.saveGeneratedTrip)
   const requestSequence = useRef(0)
   const finalRequestSequence = useRef(0)
+  const isFinalRunActiveRef = useRef(false)
   const saveRequestKey = useRef<string | null>(null)
+  const checkpointRef = useRef<ChunkedGenerationCheckpoint | null>(null)
   const pendingController = useRef<AbortController | null>(null)
   const pendingFinalController = useRef<AbortController | null>(null)
   const selector = getCurrentSelector(state.currentStep)
@@ -70,15 +80,40 @@ function useCreateTripController(): CreateTripController {
     return () => {
       requestSequence.current += 1
       finalRequestSequence.current += 1
+      isFinalRunActiveRef.current = false
       pendingController.current?.abort()
       pendingFinalController.current?.abort()
+      checkpointRef.current = null
     }
   }, [])
 
-  async function submitRequirements(requirements: TripRequirements) {
-    if (state.isLoading) {
+  function clearFinalCheckpointIfBriefChanged(nextRequirements: TripRequirements) {
+    if (checkpointRef.current === null) {
       return
     }
+
+    const normalized = getFinalItineraryRequirements(nextRequirements)
+
+    if (
+      normalized === null ||
+      buildBriefFingerprint(normalized) !==
+        checkpointRef.current.briefFingerprint
+    ) {
+      finalRequestSequence.current += 1
+      isFinalRunActiveRef.current = false
+      pendingFinalController.current?.abort()
+      pendingFinalController.current = null
+      checkpointRef.current = null
+      saveRequestKey.current = null
+    }
+  }
+
+  async function submitRequirements(requirements: TripRequirements) {
+    if (state.isLoading || state.isGeneratingFinal || state.isSavingTrip) {
+      return
+    }
+
+    clearFinalCheckpointIfBriefChanged(requirements)
 
     const validationError = validateCurrentStep(state.currentStep, requirements)
 
@@ -170,114 +205,11 @@ function useCreateTripController(): CreateTripController {
     }
   }
 
-  async function generateFinalItinerary() {
-    if (
-      state.isLoading ||
-      state.isGeneratingFinal ||
-      state.currentStep !== "readyForFinal"
-    ) {
-      return
-    }
-
-    const requirements = getFinalItineraryRequirements(state.requirements)
-
-    if (requirements === null) {
-      dispatch({
-        type: "finalGenerationFailed",
-        error: "Complete all trip requirements before generating an itinerary.",
-      })
-      return
-    }
-
-    const requestId = finalRequestSequence.current + 1
-    const controller = new AbortController()
-
-    finalRequestSequence.current = requestId
-    pendingFinalController.current?.abort()
-    pendingFinalController.current = controller
-
-    dispatch({ type: "finalGenerationStarted" })
-
-    try {
-      const response = await fetch("/api/ai-itinerary", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          requirements,
-        }),
-        signal: controller.signal,
-      })
-
-      const parsedResponse = parseFinalItineraryResponseEnvelope(
-        await readJsonBody(response)
-      )
-
-      if (finalRequestSequence.current !== requestId) {
-        return
-      }
-
-      if (!response.ok || !parsedResponse.ok) {
-        // Surface the structured `{ error, code }` envelope instead of
-        // collapsing every failure into one generic message. The confirmed
-        // brief stays in state so the user can retry without re-entering it.
-        dispatch({
-          type: "finalGenerationFailed",
-          error: formatFinalItineraryFailureMessage({
-            status: response.status,
-            ...(!parsedResponse.ok && parsedResponse.code !== undefined
-              ? { code: parsedResponse.code }
-              : {}),
-            reason: "ResponseInvalid",
-          }),
-        })
-        return
-      }
-
-      saveRequestKey.current = crypto.randomUUID()
-
-      dispatch({
-        type: "finalGenerationSucceeded",
-        itinerary: parsedResponse.data,
-        access: parsedResponse.access,
-      })
-    } catch (error) {
-      if (
-        controller.signal.aborted ||
-        finalRequestSequence.current !== requestId
-      ) {
-        return
-      }
-
-      dispatch({
-        type: "finalGenerationFailed",
-        error: formatFinalItineraryFailureMessage({
-          reason: error instanceof Error ? error.name : "UnknownError",
-        }),
-      })
-    } finally {
-      if (finalRequestSequence.current === requestId) {
-        pendingFinalController.current = null
-      }
-    }
-  }
-
-  async function saveTrip() {
-    if (state.isSavingTrip || state.finalItinerary === null) {
-      return
-    }
-
-    const requirements = getFinalItineraryRequirements(state.requirements)
-
-    if (requirements === null) {
-      dispatch({
-        type: "saveTripFailed",
-        error: "Complete all trip requirements before saving the itinerary.",
-      })
-      return
-    }
-
+  async function persistItinerary(
+    itinerary: FinalItineraryResponse,
+    requirements: FinalItineraryRequirements,
+    showSavingProgress: boolean
+  ) {
     const readinessError = getSaveTripReadinessError(convexAuth)
 
     if (readinessError !== null) {
@@ -309,7 +241,12 @@ function useCreateTripController(): CreateTripController {
       saveRequestKey.current = crypto.randomUUID()
     }
 
-    dispatch({ type: "saveTripStarted" })
+    dispatch({
+      type: "saveTripStarted",
+      ...(showSavingProgress
+        ? { progress: buildSavingProgress(requirements.durationDays) }
+        : {}),
+    })
 
     try {
       const tripId = await saveGeneratedTrip({
@@ -320,7 +257,7 @@ function useCreateTripController(): CreateTripController {
         budget: requirements.budgetTier,
         groupSize: requirements.groupSize,
         groupType: requirements.groupType,
-        generatedTripPayload: toStoredFinalItineraryPayload(state.finalItinerary),
+        generatedTripPayload: toStoredFinalItineraryPayload(itinerary),
       })
 
       dispatch({ type: "saveTripSucceeded", tripId })
@@ -333,10 +270,155 @@ function useCreateTripController(): CreateTripController {
     }
   }
 
+  async function generateFinalItinerary() {
+    if (
+      isFinalRunActiveRef.current ||
+      state.isLoading ||
+      state.isGeneratingFinal ||
+      state.isSavingTrip ||
+      state.currentStep !== "readyForFinal"
+    ) {
+      return
+    }
+
+    const requirements = getFinalItineraryRequirements(state.requirements)
+
+    if (requirements === null) {
+      dispatch({
+        type: "finalGenerationFailed",
+        error:
+          "Complete all trip requirements (up to 10 days) before generating an itinerary.",
+      })
+      return
+    }
+
+    // If a complete itinerary was already assembled and the user explicitly
+    // clicks "Retry Generation", clear the finished checkpoint to regenerate.
+    if (state.finalItinerary !== null) {
+      checkpointRef.current = null
+      saveRequestKey.current = null
+    }
+
+    isFinalRunActiveRef.current = true
+    const requestId = finalRequestSequence.current + 1
+    const controller = new AbortController()
+
+    finalRequestSequence.current = requestId
+    pendingFinalController.current?.abort()
+    pendingFinalController.current = controller
+
+    dispatch({ type: "finalGenerationStarted" })
+
+    try {
+      const outcome = await runChunkedItineraryGeneration({
+        requirements,
+        checkpoint: checkpointRef.current,
+        signal: controller.signal,
+        onCheckpoint: (updatedCheckpoint) => {
+          if (finalRequestSequence.current !== requestId) {
+            return
+          }
+          checkpointRef.current = updatedCheckpoint
+        },
+        onProgress: (progress) => {
+          if (finalRequestSequence.current !== requestId) {
+            return
+          }
+          dispatch({
+            type: "finalGenerationProgressUpdated",
+            progress,
+            access: checkpointRef.current?.access,
+          })
+        },
+      })
+
+      if (
+        (!outcome.ok && outcome.aborted) ||
+        controller.signal.aborted ||
+        finalRequestSequence.current !== requestId
+      ) {
+        return
+      }
+
+      checkpointRef.current = outcome.checkpoint
+
+      if (!outcome.ok) {
+        dispatch({
+          type: "finalGenerationFailed",
+          error: outcome.errorMessage,
+          partialRetryNote: getCheckpointPreservationNote(
+            outcome.checkpoint,
+            requirements
+          ),
+          access: outcome.checkpoint.access,
+        })
+        return
+      }
+
+      saveRequestKey.current = crypto.randomUUID()
+
+      dispatch({
+        type: "finalGenerationSucceeded",
+        itinerary: outcome.itinerary,
+        access: outcome.access,
+      })
+
+      await persistItinerary(outcome.itinerary, requirements, true)
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        finalRequestSequence.current !== requestId
+      ) {
+        return
+      }
+
+      dispatch({
+        type: "finalGenerationFailed",
+        error: formatFinalItineraryFailureMessage({
+          reason: error instanceof Error ? error.name : "UnknownError",
+        }),
+        partialRetryNote: getCheckpointPreservationNote(
+          checkpointRef.current,
+          requirements
+        ),
+        access: checkpointRef.current?.access,
+      })
+    } finally {
+      if (finalRequestSequence.current === requestId) {
+        isFinalRunActiveRef.current = false
+        pendingFinalController.current = null
+      }
+    }
+  }
+
+  async function saveTrip() {
+    if (
+      state.isSavingTrip ||
+      state.isGeneratingFinal ||
+      state.finalItinerary === null
+    ) {
+      return
+    }
+
+    const requirements = getFinalItineraryRequirements(state.requirements)
+
+    if (requirements === null) {
+      dispatch({
+        type: "saveTripFailed",
+        error: "Complete all trip requirements before saving the itinerary.",
+      })
+      return
+    }
+
+    await persistItinerary(state.finalItinerary, requirements, false)
+  }
+
   function resetFlow() {
     requestSequence.current += 1
     finalRequestSequence.current += 1
+    isFinalRunActiveRef.current = false
     saveRequestKey.current = null
+    checkpointRef.current = null
     pendingController.current?.abort()
     pendingFinalController.current?.abort()
     pendingController.current = null
@@ -377,15 +459,6 @@ function useCreateTripController(): CreateTripController {
         ...state.requirements,
         source: value.trim(),
       }),
-  }
-}
-
-async function readJsonBody(response: Response): Promise<unknown> {
-  try {
-    return await response.json()
-  } catch {
-    // Platform error pages (for example a gateway timeout) are not JSON.
-    return null
   }
 }
 
