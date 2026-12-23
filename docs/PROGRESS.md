@@ -3322,3 +3322,107 @@ Next:
 - Run the manual smoke test (1-day and 3-day trips in `/create-trip`) with the
   Groq default, then set `AI_ITINERARY_PROVIDER` in Vercel only if rollback to
   OpenRouter is ever needed.
+
+
+## 2026-12-23 — Multi-Provider Chunked Itinerary Engine (Step 1 of 3: Dynamic 5-Provider Pool)
+
+Branch: `feat/multi-provider-chunked-itinerary` (from clean `main` at `442e72e`).
+
+Completed in Step 1:
+- Added server-only `lib/ai/provider-pool.ts` implementing dynamic multi-provider
+  slot discovery (`getConfiguredPoolProviders`), deterministic round-robin
+  candidate rotation with optional `preferredProvider` priority hints
+  (`orderPoolCandidates`), safe markdown code-fence stripping
+  (`stripJsonCodeFences`), and resilient JSON execution
+  (`runPooledJsonCompletion`) using the existing `openai` SDK with zero new
+  dependencies.
+- Supported OpenAI-compatible free-tier pool providers auto-enabled solely when
+  their required server environment variables are non-empty:
+  `gemini` (plus optional distinct `gemini-fallback` slot via
+  `GEMINI_FALLBACK_MODEL`), `groq` (`max_completion_tokens`), `openrouter`
+  (without `provider.require_parameters`), `cloudflare` (`CLOUDFLARE_ACCOUNT_ID`
+  + `CLOUDFLARE_API_KEY`), `cohere`, and optional `huggingface`.
+- Enforced single-attempt-per-slot bounding, immediate stop on caller
+  `AbortSignal`, runtime validation via caller `validate(parsed)`, sanitized
+  per-attempt diagnostics (`{ provider, slotId, model, status?, code }`), and
+  typed `ProviderPoolError` aggregate error codes (`configuration_error`,
+  `provider_rate_limited`, `provider_timeout`, `provider_billing_error`,
+  `provider_error`) with zero secret/header/body leakage.
+- Added 12 deterministic unit tests in `tests/provider-pool.test.ts` (zero live
+  network calls) and documented the new server-only environment variable names
+  in `docs/ENVIRONMENT.md`.
+- Left Convex, Clerk, Geoapify, Leaflet, `/api/ai-model`, and `/api/ai-itinerary`
+  untouched pending Step 2 and Step 3 integration.
+
+
+## 2026-12-23 — Multi-Provider Chunked Itinerary Engine (Step 2 of 3: Chunked Outline & Day-Slice API Routes)
+
+Branch: `feat/multi-provider-chunked-itinerary` (on top of Step 1 commit `c4085ae`).
+
+Completed in Step 2:
+- Added pure, client-and-server-safe `lib/ai/itinerary-chunks.ts` defining:
+  - `OutlineRequest` (`parseOutlineRequest`, bounding `durationDays` to `1..10`)
+    and `ItineraryOutlineResponse` (`validateItineraryOutlineResponse`, reusing
+    canonical `parseFinalItineraryResponse` rules for `travelPlan`, `summary`,
+    `hotels`, and optional `practicalNotes`, strictly rejecting coordinates,
+    provider place IDs, image URLs, and ratings, plus validating sequential
+    `1..durationDays` `dayOutlines`).
+  - `ChunkRequest` (`parseChunkRequest`, enforcing `1 <= startDay <= endDay <= durationDays <= 10`,
+    max 2 days per chunk, matching `dayOutlines` for the slice, and deduplicated
+    `usedPlaceNames`) and `ItineraryChunkResponse`
+    (`validateItineraryChunkResponse`, delegating canonical `ItineraryDay`
+    activity/place validation to `parseFinalItineraryResponse` and enforcing
+    sequential `startDay..endDay` coverage).
+  - Pure slice planner (`planItineraryChunkSlices`), place-name extractor
+    (`extractUsedPlaceNamesFromDays`), response envelope parsers
+    (`parseOutlineResponseEnvelope`, `parseChunkResponseEnvelope`), prompt
+    builders (`buildOutlinePrompts`, `buildChunkPrompts`), and pure final
+    assembler (`assembleChunkedItinerary`) verified through
+    `parseFinalItineraryResponse` and `validateItineraryDuration`.
+- Added Clerk-authenticated server routes:
+  - `app/api/ai-itinerary/outline/route.ts` (`maxDuration = 60`,
+    `preferredProvider: "gemini"`, `preferredSlotIndex: 0`,
+    `maxOutputTokens: 2200`, `perAttemptTimeoutMs: 20000`, `request.signal`).
+  - `app/api/ai-itinerary/chunk/route.ts` (`maxDuration = 60`, round-robin
+    `preferredSlotIndex: chunkIndex + 1`, no pinned provider,
+    `maxOutputTokens: 2400`, `perAttemptTimeoutMs: 20000`, `request.signal`).
+  - Clean `ProviderPoolError` mapping to HTTP status and user-safe `{ error, code }`
+    envelopes with zero raw provider leakage.
+- Preserved existing `app/api/ai-itinerary/route.ts`, `lib/ai/contract.ts`,
+  Convex, Clerk, Geoapify, Leaflet, `/api/ai-model`, and all frontend components
+  untouched pending Step 3.
+- Added deterministic mocked Vitest suites in `tests/itinerary-chunks.test.ts`
+  and `tests/ai-itinerary-chunked-routes.test.ts` (zero live provider calls).
+
+
+## 2026-12-23 — Multi-Provider Chunked Itinerary Engine (Step 3 of 3: Client Orchestrator, Partial Retry & 1–10 Day UX)
+
+Branch: `feat/multi-provider-chunked-itinerary` (on top of Step 2 commit `710b5ba`).
+
+Completed in Step 3:
+- Aligned `/create-trip` duration UX and validation to `1..10` days in
+  `components/create-trip/create-trip-flow.ts` and
+  `components/create-trip/generative-ui.tsx` (quick presets `1, 3, 5, 7, 10`
+  days, stepper + numeric input bounded `1..10` with `"Up to 10 days supported"`
+  helper text, and clear inline validation when `> 10` days is entered).
+- Added client chunked orchestrator `components/create-trip/chunked-generation.ts`
+  and wired `components/create-trip/use-create-trip-controller.ts` to run
+  `POST /api/ai-itinerary/outline` followed by sequential 1-to-2-day
+  `POST /api/ai-itinerary/chunk` calls, reusing `planItineraryChunkSlices`,
+  `extractUsedPlaceNamesFromDays`, `parseOutlineResponseEnvelope`,
+  `parseChunkResponseEnvelope`, and `assembleChunkedItinerary` directly from
+  `lib/ai/itinerary-chunks.ts`.
+- Implemented `ChunkedGenerationCheckpoint` keyed by confirmed-brief fingerprint
+  so partial failures preserve `partialOutline`, `access`, and completed day
+  slices, display a clear resume note (e.g., `"Outline & Days 1–4 saved — Retry will resume from Days 5–6"`),
+  resume strictly from the failed step on retry, guard against double-submit,
+  abort/clear checkpoints on `Start Over` or brief edits, and pass the assembled
+  `FinalItineraryResponse` into the existing idempotent Convex save and
+  `/view-trip/[tripId]` redirect flow.
+- Added truthful live step status and an accessible `role="progressbar"` in
+  `components/create-trip/generative-ui.tsx`, surfaced live status in
+  `components/create-trip/trip-preview-panel.tsx`, and fixed vertical clipping on
+  both the left-panel action buttons and the 5-card trip brief summary row.
+- Added deterministic mocked unit coverage in `tests/chunked-generation.test.ts`
+  and updated `tests/create-trip-flow.test.ts`, `docs/ARCHITECTURE.md`,
+  `docs/DECISIONS.md`, and `docs/PROGRESS.md` (zero live provider calls).

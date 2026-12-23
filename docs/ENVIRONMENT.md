@@ -15,12 +15,22 @@ Variable names only. Never commit or print values.
 | `CONVEX_DEPLOYMENT` | Server-only | Generated Convex deployment identifier, if present |
 | `CONVEX_DEPLOY_KEY` | Build/CI-only | Convex production or preview deploy key for Vercel build integration |
 | `CLERK_JWT_ISSUER_DOMAIN` | Server-only | Convex auth configuration for Clerk JWT issuer |
-| `OPEN_ROUTER_API_KEY` | Server-only | OpenRouter server calls; used only when `AI_ITINERARY_PROVIDER=openrouter` and by the smoke route |
-| `OPEN_ROUTER_MODEL` | Server-only | Server-selected OpenRouter model for the rollback path |
-| `GROQ_API_KEY` | Server-only secret | GroqCloud server calls during staged provider migration |
-| `GROQ_MODEL` | Server-only configuration | Non-secret, server-selected Groq model ID |
-| `GROQ_ITINERARY_MODEL` | Server-only configuration | Optional non-secret Groq model ID for final itinerary generation; falls back to `GROQ_MODEL` when unset or blank |
-| `AI_ITINERARY_PROVIDER` | Server-only configuration | Final itinerary provider: `groq` (default) or `openrouter` rollback; unknown values use `groq`; no automatic fallback |
+| `OPEN_ROUTER_API_KEY` | Server-only secret | OpenRouter multi-provider pool calls, smoke route, and legacy single-shot rollback |
+| `OPEN_ROUTER_MODEL` | Server-only configuration | Non-secret OpenRouter model ID for the provider pool (defaults to `openrouter/free`) and legacy rollback |
+| `GROQ_API_KEY` | Server-only secret | GroqCloud conversational `/api/ai-model` calls and multi-provider itinerary pool calls |
+| `GROQ_MODEL` | Server-only configuration | Non-secret Groq model ID for `/api/ai-model` and pool fallback (defaults to `openai/gpt-oss-20b` in the pool) |
+| `GROQ_ITINERARY_MODEL` | Server-only configuration | Optional non-secret Groq model ID override for itinerary pool and legacy single-shot generation; falls back to `GROQ_MODEL` |
+| `AI_ITINERARY_PROVIDER` | Server-only configuration | Legacy `/api/ai-itinerary` single-shot provider selector (`groq` default or `openrouter` rollback) |
+| `GEMINI_API_KEY` | Server-only secret | Google Gemini OpenAI-compatible multi-provider pool calls |
+| `GEMINI_MODEL` | Server-only configuration | Primary non-secret Gemini model ID for the provider pool (defaults to `gemini-3.5-flash-lite`) |
+| `GEMINI_FALLBACK_MODEL` | Server-only configuration | Optional secondary non-secret Gemini model ID registered as a distinct quota-bucket slot in the provider pool |
+| `CLOUDFLARE_ACCOUNT_ID` | Server-only configuration | Cloudflare Workers AI account identifier required alongside `CLOUDFLARE_API_KEY` for the provider pool |
+| `CLOUDFLARE_API_KEY` | Server-only secret | Cloudflare Workers AI API token for the provider pool |
+| `CLOUDFLARE_MODEL` | Server-only configuration | Non-secret Cloudflare Workers AI model ID (defaults to `@cf/meta/llama-3.3-70b-instruct-fp8-fast`) |
+| `COHERE_API_KEY` | Server-only secret | Cohere OpenAI-compatibility API key for the provider pool |
+| `COHERE_MODEL` | Server-only configuration | Non-secret Cohere model ID (defaults to `command-a-03-2025`) |
+| `HF_TOKEN` | Server-only secret | Optional HuggingFace router API token for the provider pool |
+| `HF_MODEL` | Server-only configuration | Optional non-secret HuggingFace model ID for the provider pool |
 | `GEOAPIFY_API_KEY` | Server-only | Geoapify place-enrichment server calls |
 
 `ARCJET_KEY` is removed and unused: Arcjet was removed from the project, no code

@@ -24,6 +24,7 @@ function CreateTripShell() {
           state={controller.state}
         />
         <TripPreviewPanel
+          generationProgress={controller.state.generationProgress}
           hasFinalError={controller.state.finalError !== null}
           hasFinalItinerary={controller.state.finalItinerary !== null}
           hasSaveError={controller.state.saveError !== null}

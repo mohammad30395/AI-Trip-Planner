@@ -75,9 +75,9 @@ function ConversationPanel({
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-4 p-4 sm:p-5">
+      <div className="flex min-h-0 flex-1 flex-col gap-3.5 p-4 sm:p-5">
         <div
-          className="min-h-[12rem] flex-1 overflow-y-auto rounded-[var(--app-card-radius)] border bg-soft-surface/70 p-3 sm:min-h-[16rem] sm:p-4 xl:min-h-0"
+          className="min-h-[8rem] flex-1 overflow-y-auto rounded-[var(--app-card-radius)] border bg-soft-surface/70 p-3 sm:min-h-[11rem] sm:p-4 xl:min-h-[6rem]"
           aria-live="polite"
         >
           <div className="grid gap-3">
@@ -99,12 +99,12 @@ function ConversationPanel({
         </div>
 
         {state.error !== null ? (
-          <p className="rounded-[var(--app-control-radius)] border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <p className="flex-none rounded-[var(--app-control-radius)] border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
             {state.error}
           </p>
         ) : null}
 
-        <div className="flex-none overflow-y-auto rounded-[var(--app-card-radius)] border bg-background p-4 xl:max-h-[min(22rem,38dvh)]">
+        <div className="min-h-0 shrink overflow-y-auto overscroll-contain rounded-[var(--app-card-radius)] border bg-background p-4 pb-5 xl:max-h-[min(25rem,46dvh)]">
           {renderGenerativeUI({
             disabled: isBusy,
             selector,
@@ -121,6 +121,8 @@ function ConversationPanel({
             finalError: state.finalError,
             finalItinerary: state.finalItinerary,
             generationAccess: state.generationAccess,
+            generationProgress: state.generationProgress,
+            partialRetryNote: state.partialRetryNote,
             isGeneratingFinal: state.isGeneratingFinal,
             isSavingTrip: state.isSavingTrip,
             saveError: state.saveError,
@@ -129,7 +131,7 @@ function ConversationPanel({
         </div>
       </div>
 
-      <footer className="flex flex-none flex-col gap-3 border-t bg-soft-surface/50 p-4 sm:flex-row sm:justify-between sm:px-5">
+      <footer className="flex flex-none flex-wrap items-center gap-3 border-t bg-soft-surface/50 px-4 py-3.5 sm:justify-between sm:px-5">
         <Button
           className="w-full sm:w-auto"
           disabled={isBusy}

@@ -14,6 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 
+import type { ChunkedGenerationProgress } from "./chunked-generation"
 import {
   formatBudget,
   formatGroupType,
@@ -22,6 +23,7 @@ import {
 } from "./create-trip-flow"
 
 type TripPreviewPanelProps = {
+  generationProgress?: ChunkedGenerationProgress | null
   hasFinalError: boolean
   hasFinalItinerary: boolean
   hasSaveError: boolean
@@ -40,6 +42,7 @@ type BriefItem = {
 }
 
 function TripPreviewPanel({
+  generationProgress = null,
   hasFinalError,
   hasFinalItinerary,
   hasSaveError,
@@ -90,25 +93,23 @@ function TripPreviewPanel({
         </Badge>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-4 p-4 sm:p-5">
-        <div className="relative flex min-h-[18rem] flex-1 flex-col overflow-hidden rounded-[calc(var(--app-panel-radius)-0.35rem)] border bg-soft-surface p-4 sm:min-h-[21rem] sm:p-5 xl:min-h-0">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-5">
+        <div className="relative flex flex-1 flex-col justify-between gap-4 rounded-[calc(var(--app-panel-radius)-0.35rem)] border bg-soft-surface p-4 sm:p-5">
           <div
             aria-hidden="true"
-            className="absolute inset-0 opacity-70"
-            style={{
-              backgroundImage:
-                "linear-gradient(to right, var(--border) 1px, transparent 1px), linear-gradient(to bottom, var(--border) 1px, transparent 1px)",
-              backgroundSize: "46px 46px",
-            }}
-          />
-          <div
-            aria-hidden="true"
-            className="absolute inset-x-0 top-[32%] h-24 -rotate-3 bg-info/10"
-          />
-          <div
-            aria-hidden="true"
-            className="absolute inset-x-0 bottom-[18%] h-20 rotate-2 bg-success/10"
-          />
+            className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]"
+          >
+            <div
+              className="absolute inset-0 opacity-70"
+              style={{
+                backgroundImage:
+                  "linear-gradient(to right, var(--border) 1px, transparent 1px), linear-gradient(to bottom, var(--border) 1px, transparent 1px)",
+                backgroundSize: "46px 46px",
+              }}
+            />
+            <div className="absolute inset-x-0 top-[32%] h-24 -rotate-3 bg-info/10" />
+            <div className="absolute inset-x-0 bottom-[18%] h-20 rotate-2 bg-success/10" />
+          </div>
 
           <div className="relative z-10 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div className="max-w-sm rounded-[var(--app-card-radius)] border bg-background/90 p-4 shadow-[var(--app-shadow-card)]">
@@ -128,6 +129,7 @@ function TripPreviewPanel({
                 {getWorkspaceStatus({
                   completedCount,
                   destination,
+                  generationProgress,
                   hasFinalItinerary,
                   hasSaveError,
                   isReady,
@@ -144,8 +146,8 @@ function TripPreviewPanel({
             </div>
           </div>
 
-          <div className="relative z-10 grid flex-1 place-items-center py-6">
-            <div className="relative h-full min-h-[8rem] w-full max-w-2xl">
+          <div className="relative z-10 grid flex-1 place-items-center py-2 sm:py-3">
+            <div className="relative h-full min-h-[5.5rem] w-full max-w-2xl sm:min-h-[6.5rem]">
               <svg
                 className="absolute inset-0 h-full w-full"
                 viewBox="0 0 640 260"
@@ -164,12 +166,12 @@ function TripPreviewPanel({
               </svg>
 
               <RoutePoint
-                className="left-[4%] top-[62%]"
+                className="left-[4%] top-[56%]"
                 label="From"
                 value={source || "Not set"}
               />
               <RoutePoint
-                className="right-[5%] top-[12%]"
+                className="right-[5%] top-[8%]"
                 label="To"
                 value={destination || "Not set"}
                 variant="destination"
@@ -177,7 +179,7 @@ function TripPreviewPanel({
             </div>
           </div>
 
-          <dl className="relative z-10 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+          <dl className="relative z-10 grid shrink-0 items-stretch gap-2.5 sm:grid-cols-2 xl:grid-cols-5">
             {briefItems.map((item) => (
               <BriefTile key={item.label} item={item} />
             ))}
@@ -245,18 +247,18 @@ function BriefTile({ item }: { item: BriefItem }) {
   return (
     <div
       className={cn(
-        "min-w-0 rounded-[var(--app-control-radius)] border bg-background/90 p-3",
+        "flex h-full min-w-0 flex-col justify-between gap-2 rounded-[var(--app-control-radius)] border bg-background/95 p-3 pb-3.5",
         !item.isComplete && "text-muted-foreground"
       )}
     >
-      <dt className="flex items-center gap-2 text-xs font-medium uppercase tracking-normal">
+      <dt className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-normal">
         <Icon
-          className={cn("size-3.5", item.isComplete && "text-primary")}
+          className={cn("size-3.5 shrink-0", item.isComplete && "text-primary")}
           aria-hidden="true"
         />
-        {item.label}
+        <span className="min-w-0 truncate">{item.label}</span>
       </dt>
-      <dd className="mt-2 min-w-0 break-words text-sm font-semibold text-foreground">
+      <dd className="min-w-0 break-words [overflow-wrap:anywhere] text-sm leading-snug font-semibold text-foreground">
         {item.value}
       </dd>
     </div>
@@ -310,6 +312,7 @@ function getBriefItems(requirements: TripRequirements): BriefItem[] {
 function getWorkspaceStatus({
   completedCount,
   destination,
+  generationProgress,
   hasFinalItinerary,
   hasSaveError,
   isReady,
@@ -320,6 +323,7 @@ function getWorkspaceStatus({
 }: {
   completedCount: number
   destination: string
+  generationProgress: ChunkedGenerationProgress | null
   hasFinalItinerary: boolean
   hasSaveError: boolean
   isReady: boolean
@@ -333,7 +337,10 @@ function getWorkspaceStatus({
   }
 
   if (isSavingTrip) {
-    return "Saving the generated itinerary without changing the confirmed brief."
+    return (
+      generationProgress?.statusLabel ??
+      "Saving the generated itinerary without changing the confirmed brief."
+    )
   }
 
   if (hasSaveError) {
@@ -345,7 +352,10 @@ function getWorkspaceStatus({
   }
 
   if (isGeneratingFinal) {
-    return "Building the final itinerary from your confirmed trip brief."
+    return (
+      generationProgress?.statusLabel ??
+      "Building the final itinerary from your confirmed trip brief."
+    )
   }
 
   if (isReady) {

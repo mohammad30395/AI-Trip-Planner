@@ -117,14 +117,42 @@ const finalPresentationBase = {
 }
 
 describe("create-trip pure state helpers", () => {
-  test("validates missing fields at the UI boundary", () => {
+  test("validates missing fields and enforces the 1-10 day cap at the UI boundary", () => {
     expect(validateCurrentStep("source", initialCreateTripState.requirements)).toBe(
       "Enter a starting city."
     )
-    expect(validateCurrentStep("duration", {
-      ...initialCreateTripState.requirements,
-      durationDays: 31,
-    })).toBe("Duration must be between 1 and 30 days.")
+    expect(
+      validateCurrentStep("duration", {
+        ...initialCreateTripState.requirements,
+        durationDays: 10,
+      })
+    ).toBeNull()
+    expect(
+      validateCurrentStep("duration", {
+        ...initialCreateTripState.requirements,
+        durationDays: 11,
+      })
+    ).toBe(
+      "Up to 10 days are supported. Choose a duration between 1 and 10 days."
+    )
+    expect(
+      areRequirementsComplete({
+        ...completeRequirements,
+        durationDays: 10,
+      })
+    ).toBe(true)
+    expect(
+      areRequirementsComplete({
+        ...completeRequirements,
+        durationDays: 11,
+      })
+    ).toBe(false)
+    expect(
+      getStepFromSelector("review", {
+        ...completeRequirements,
+        durationDays: 12,
+      })
+    ).toBe("duration")
   })
 
   test("compacts requirements without empty fields", () => {

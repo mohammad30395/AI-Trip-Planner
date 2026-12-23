@@ -31,7 +31,7 @@ Server-only responsibilities:
 - Clerk Billing entitlement checks
 - Convex mutations and queries that require verified identity
 - GroqCloud conversational AI calls
-- Final-itinerary AI calls (GroqCloud by default, OpenRouter rollback)
+- Multi-provider chunked final-itinerary AI calls (`gemini`, `groq`, `openrouter`, `cloudflare`, `cohere`, and optional `huggingface`) plus single-shot fallback routes
 - Geoapify place-enrichment calls
 - Structured itinerary validation before persistence
 
@@ -69,17 +69,45 @@ Provider failures use the existing deterministic conversation fallback. Final
 itinerary generation remains disconnected; a complete brief transitions only
 to `READY_FOR_FINAL`.
 
-The `/api/ai-itinerary` route is the authenticated server boundary for final
-itinerary generation. The provider is selected by the server-only
-`AI_ITINERARY_PROVIDER` variable: `groq` (default) calls `runGroqFinalItinerary`,
-and `openrouter` calls `runOpenRouterFinalItinerary` for rollback. There is no
-automatic dual-send or cross-provider fallback; a failure on the selected
-provider is returned as a sanitized error. The route accepts complete normalized
-requirements only, builds a provider-specific prompt (`lib/ai/final-itinerary-prompt.ts`),
-validates the model response server-side, rejects mismatched itinerary day
-counts, and declares `maxDuration = 60` with a 55-second route deadline so slow
-generations return a clean 504 envelope. Generated prices and place details are
-not verified facts until later Geoapify enrichment.
+The `/api/ai-itinerary/outline` and `/api/ai-itinerary/chunk` routes are the
+primary authenticated server boundaries for `/create-trip` final itinerary
+generation (supporting 1 to 10 days):
+- Both routes require Clerk authentication (`auth.protect()`) first, declare
+  `maxDuration = 60`, validate request bodies through `lib/ai/itinerary-chunks.ts`,
+  and execute generation through the server-only dynamic provider pool in
+  `lib/ai/provider-pool.ts`.
+- `lib/ai/provider-pool.ts` auto-discovers active OpenAI-compatible free-tier
+  provider slots solely from non-empty server environment variables (`gemini`,
+  optional distinct `gemini-fallback` via `GEMINI_FALLBACK_MODEL`, `groq`,
+  `openrouter`, `cloudflare`, `cohere`, and optional `huggingface`), uses
+  `response_format: { type: "json_object" }`, strips accidental markdown code
+  fences, enforces strict runtime validators, caps attempts at one try per
+  active slot, stops immediately on caller `AbortSignal`, and maps aggregate
+  failures (`configuration_error`, `provider_rate_limited`, `provider_timeout`,
+  `provider_billing_error`, `provider_error`) without exposing keys, headers, or
+  raw provider bodies.
+- `/api/ai-itinerary/outline` prefers `gemini` (`preferredSlotIndex: 0`,
+  `maxOutputTokens: 2200`, `perAttemptTimeoutMs: 20000`) to generate
+  `travelPlan`, `summary`, `hotels`, optional `practicalNotes`, and sequential
+  `1..durationDays` `dayOutlines` with distinct neighborhood focus areas and
+  anchor stops, plus Clerk Billing Free/Premium `access` metadata.
+- `/api/ai-itinerary/chunk` generates 1-to-2-day activity slices (`startDay..endDay`,
+  max 2 days per call, `maxOutputTokens: 2400`, `perAttemptTimeoutMs: 20000`)
+  using `preferredSlotIndex: chunkIndex + 1` with no pinned provider so
+  consecutive slices spread round-robin across all configured providers while
+  forwarding cumulative `usedPlaceNames` to prevent duplicate attractions.
+- On the client, `components/create-trip/chunked-generation.ts` and
+  `useCreateTripController()` orchestrate `/outline` followed by sequential
+  2-day `/chunk` calls, display truthful step-by-step progress, checkpoint
+  `partialOutline` and completed slices by confirmed-brief fingerprint so
+  retries resume from the exact failed step, assemble the canonical
+  `FinalItineraryResponse` via `assembleChunkedItinerary` (verified by
+  `parseFinalItineraryResponse` and `validateItineraryDuration`), and pass it
+  unchanged into the idempotent Convex save and `/view-trip/[tripId]` redirect
+  flow.
+
+The legacy single-shot `/api/ai-itinerary` route remains intact and backward
+compatible (`AI_ITINERARY_PROVIDER`: `groq` default or `openrouter` rollback).
 
 The Groq final path uses a provider-specific wire schema whose
 application-optional fields are required but nullable, sent with
